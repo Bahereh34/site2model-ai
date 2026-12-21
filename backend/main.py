@@ -57,7 +57,9 @@ OSM_MAP_URL = os.getenv("OSM_MAP_URL", "https://api.openstreetmap.org/api/0.6/ma
 # abandon a valid request before Overpass has finished processing it.
 OVERPASS_TIMEOUT_SECONDS = int(os.getenv("OVERPASS_TIMEOUT_SECONDS", "25"))
 OSM_ALLOW_EMPTY_FALLBACK = os.getenv("OSM_ALLOW_EMPTY_FALLBACK", "true").strip().lower() in {"1", "true", "yes", "on"}
-OSM_CACHE_DIR = Path(__file__).resolve().parent / ".osm_cache"
+# Serverless hosts (Vercel) only allow writing under /tmp, so caches and weather files go there.
+WRITABLE_ROOT = Path(tempfile.gettempdir()) / "site2model" if os.getenv("VERCEL") else Path(__file__).resolve().parent
+OSM_CACHE_DIR = Path(os.getenv("OSM_CACHE_DIR", str(WRITABLE_ROOT / ".osm_cache")))
 # Keep successful OSM responses available for offline demos for 30 days.
 OSM_CACHE_SECONDS = int(os.getenv("OSM_CACHE_SECONDS", "2592000"))
 TOPO_URL = os.getenv("TOPO_URL", "https://api.opentopodata.org/v1/srtm90m")
@@ -1090,7 +1092,7 @@ def _weather_path(requested: str | None) -> Path | None:
 
 def _weather_directory() -> Path:
     configured = Path(os.getenv("WEATHER_EPWS_DIR", "weather"))
-    return (configured if configured.is_absolute() else BACKEND_DIR / configured).resolve()
+    return (configured if configured.is_absolute() else WRITABLE_ROOT / configured).resolve()
 
 
 def _catalog_field(row: dict[str, str], names: tuple[str, ...]) -> str:
