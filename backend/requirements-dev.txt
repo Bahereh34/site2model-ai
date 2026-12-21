@@ -1,0 +1,3 @@
+-r requirements.txt
+# Test tools; not installed on the server.
+pytest>=8,<10

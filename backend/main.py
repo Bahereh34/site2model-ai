@@ -25,6 +25,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field, ValidationError
 from pyproj import CRS, Transformer
 from starlette.concurrency import run_in_threadpool
@@ -39,9 +40,11 @@ app = FastAPI(title="Site2Model AI API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[s.strip() for s in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT"],
     allow_headers=["*"],
 )
+# Site models are large JSON; compressing keeps them well under hosting response limits.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 UMD_CENTER = (38.9869, -76.9426)  # Initial demo anchor; not a surveyed campus centroid.
 USER_AGENT = os.getenv("SITE2MODEL_USER_AGENT", "Site2ModelMVP/0.1 (educational prototype)")

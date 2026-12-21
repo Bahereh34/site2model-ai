@@ -26,7 +26,7 @@ Extract the ZIP. Open the nested `site2model-ai` folder in VS Code, **not the ou
 ```powershell
 cd backend
 py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
@@ -59,6 +59,27 @@ Use a Python version supported by your PyTorch build (Python 3.11 or 3.12 genera
 ```
 
 The model `depth-anything/Depth-Anything-V2-Small-hf` downloads on first request, which needs network connectivity. In quick relief mode the backend does not use an AI depth model. **Relative depth does not equal calibrated metric distance.**
+
+## Deploy to Vercel
+
+The repository deploys as one Vercel project with two services (see `vercel.json`):
+the Vite frontend at `/` and the FastAPI backend at `/api` (and `/health`). The
+frontend calls `/api/...` on the same domain, so no CORS setup or API URL is needed.
+
+1. In Vercel, import the GitHub repository. Keep **Root Directory** `./` and the
+   **Services** preset (Vercel reads `vercel.json`).
+2. Add environment variables (Project → Settings → Environment Variables):
+   - `GEOAPIFY_API_KEY`: needed to search any address (secret; never commit it).
+   - `SITE2MODEL_USER_AGENT`: identifies the app to OpenStreetMap and other data services.
+3. Deploy. Every push to `main` redeploys automatically.
+
+Hosted limits to know:
+- Each request can run for up to 300 s (Hobby plan); large 1,000 m sites take the longest.
+- Request bodies are limited to 4.5 MB. Large photos are resized in the browser before
+  upload; EPW weather files over 4.5 MB must be used locally.
+- The data cache lives in `/tmp` and is cleared when the server restarts.
+- EnergyPlus and Radiance are not available on Vercel; those runs report "unavailable".
+  All in-browser analysis (solar, shadows, runoff, reports) works normally.
 
 ## Data ownership and export
 
