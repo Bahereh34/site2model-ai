@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import random
 import re
 import csv
 import shutil
@@ -15,6 +16,7 @@ import time
 import io
 import zipfile
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from dotenv import load_dotenv
 from functools import lru_cache
@@ -59,6 +61,19 @@ OSM_CACHE_DIR = Path(__file__).resolve().parent / ".osm_cache"
 # Keep successful OSM responses available for offline demos for 30 days.
 OSM_CACHE_SECONDS = int(os.getenv("OSM_CACHE_SECONDS", "2592000"))
 TOPO_URL = os.getenv("TOPO_URL", "https://api.opentopodata.org/v1/srtm90m")
+# Spacing of representative trees in OSM tree rows/woodland, and a viewer-friendly cap.
+TREE_SPACING_M = 9.0
+MAX_TREES = 8000
+# Meta/WRI Canopy Height Map v2 (about 1 m pixels), public cloud-optimized GeoTIFFs.
+CANOPY_URL = os.getenv("CANOPY_URL", "https://dataforgood-fb-data.s3.amazonaws.com/forests/v2/global/dinov3_global_chm_v2_ml3/chm/{quadkey}.tif")
+MIN_TREE_HEIGHT_M = 3.0
+# Elevation encoded in PNG tiles; needs no key.
+TERRAIN_TILE_URL = os.getenv("TERRAIN_TILE_URL", "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png")
+# Runoff inputs. All are public US government services without keys.
+ATLAS14_URL = os.getenv("ATLAS14_URL", "https://hdsc.nws.noaa.gov/cgi-bin/new/fe_text_mean.csv")
+SOIL_URL = os.getenv("SOIL_URL", "https://sdmdataaccess.sc.egov.usda.gov/Tabular/post.rest")
+IMPERVIOUS_URL = os.getenv("IMPERVIOUS_URL", "https://www.mrlc.gov/geoserver/mrlc_display/wms")
+IMPERVIOUS_LAYER = os.getenv("IMPERVIOUS_LAYER", "NLCD_2021_Impervious_L48")
 ARCHITECTURE_MODEL = "HuggingFaceTB/SmolVLM-500M-Instruct"
 ARCHITECTURE_MODEL_LOCK = Lock()
 
@@ -69,6 +84,8 @@ class GenerateRequest(BaseModel):
     buildings: bool = True
     roads: bool = True
     terrain: bool = True
+    trees: bool = True
+    topography: bool = True
 
 
 class SimulationRequest(BaseModel):
@@ -404,8 +421,520 @@ def parse_osm(elements: list[dict], transformer: Transformer, origin_x: float, o
     return buildings, roads
 
 
+def _tree_elements_from_map_xml(content: bytes) -> list[dict[str, Any]]:
+    """Convert standard OSM map XML to the same element shape Overpass returns."""
+    root = ET.fromstring(content)
+    nodes = {node.get("id"): node for node in root.findall("node")}
+    elements: list[dict[str, Any]] = []
+    for kind in ("node", "way"):
+        for item in root.findall(kind):
+            tags = {tag.get("k"): tag.get("v", "") for tag in item.findall("tag")}
+            if kind == "node" and tags.get("natural") == "tree":
+                elements.append({"type": "node", "id": int(item.get("id")), "tags": tags, "lat": float(item.get("lat")), "lon": float(item.get("lon"))})
+            elif kind == "way" and (tags.get("natural") in {"tree_row", "wood"} or tags.get("landuse") == "forest"):
+                refs = [nodes[ref.get("ref")] for ref in item.findall("nd") if ref.get("ref") in nodes]
+                elements.append({"type": "way", "id": int(item.get("id")), "tags": tags, "geometry": [{"lat": float(n.get("lat")), "lon": float(n.get("lon"))} for n in refs]})
+    return elements
+
+
+def query_osm_trees(lat: float, lon: float, radius: int) -> tuple[list[dict[str, Any]], str]:
+    """Fetch trees, tree rows and woodland. Trees are optional: failures never raise.
+
+    This is separate from query_osm so existing building/road cache keys stay
+    valid. Tree responses live in a subfolder because query_osm's demo fallback
+    may read any JSON file directly inside OSM_CACHE_DIR.
+    """
+    around = f"(around:{radius},{lat},{lon})"
+    query = (
+        f"[out:json][timeout:{OVERPASS_TIMEOUT_SECONDS}];("
+        f'node{around}["natural"="tree"];way{around}["natural"="tree_row"];'
+        f'way{around}["natural"="wood"];way{around}["landuse"="forest"];);out tags geom;'
+    )
+    cache_dir = OSM_CACHE_DIR / "trees"
+    cache_path = cache_dir / (hashlib.sha256(query.encode("utf-8")).hexdigest() + ".json")
+    stale = None
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(cached, list):
+            if time.time() - cache_path.stat().st_mtime < OSM_CACHE_SECONDS:
+                return cached, "available"
+            stale = cached
+    except (OSError, ValueError):
+        pass
+
+    def save(elements: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+        # An empty list is a valid answer here: many areas have no mapped trees.
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(elements), encoding="utf-8")
+        except OSError:
+            pass
+        return elements, "available"
+
+    failures = []
+    deadline = time.monotonic() + 60  # Do not hold up the model for an optional layer.
+    with httpx.Client(timeout=httpx.Timeout(float(OVERPASS_TIMEOUT_SECONDS + 5), connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+        for url in dict.fromkeys([OVERPASS_URL, OVERPASS_BACKUP_URL, OVERPASS_THIRD_URL, OVERPASS_FOURTH_URL]):
+            if time.monotonic() > deadline:
+                break
+            try:
+                response = client.post(url, data={"data": query})
+                response.raise_for_status()
+                data = response.json()
+                # Overpass reports timeouts as HTTP 200 with a "remark".
+                if not isinstance(data.get("elements"), list) or data.get("remark"):
+                    raise ValueError(str(data.get("remark") or "invalid response"))
+                return save(data["elements"])
+            except (httpx.HTTPError, ValueError, AttributeError) as exc:
+                failures.append(f"{url}: {type(exc).__name__} ({str(exc)[:100]})")
+        if stale is not None:
+            return stale, "available"
+        try:
+            lat_delta = radius / 111_320
+            lon_delta = radius / max(111_320 * math.cos(math.radians(lat)), 1)
+            response = client.get(OSM_MAP_URL, params={"bbox": f"{lon - lon_delta},{lat - lat_delta},{lon + lon_delta},{lat + lat_delta}"})
+            response.raise_for_status()
+            return save(_tree_elements_from_map_xml(response.content))
+        except (httpx.HTTPError, ET.ParseError, ValueError, TypeError) as exc:
+            failures.append(f"{OSM_MAP_URL}: {type(exc).__name__} ({str(exc)[:100]})")
+    print("Warning: OSM trees unavailable: " + "; ".join(failures))
+    return [], "unavailable"
+
+
+def fetch_canopy(lat: float, lon: float, radius: int) -> tuple[Any, float, float, float] | None:
+    """Canopy heights (m) around the site from the Meta/WRI ~1 m global map (v2).
+
+    Returns (heights, left, top, pixel size) in EPSG:3857, or None. The map is
+    optional, so a missing dependency, tile or connection never raises.
+    """
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.errors import RasterioError
+        from rasterio.windows import Window
+    except ImportError:
+        print("Warning: canopy map needs rasterio. Run: python -m pip install -r requirements.txt")
+        return None
+
+    cache_dir = OSM_CACHE_DIR / "canopy"
+    key = hashlib.sha256(f"{CANOPY_URL}|{lat:.6f}|{lon:.6f}|{radius}".encode("utf-8")).hexdigest()
+    cache_path = cache_dir / f"{key}.npz"
+    try:
+        with np.load(cache_path) as saved:
+            return saved["heights"], float(saved["left"]), float(saved["top"]), float(saved["pixel"])
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        pass
+
+    # Tiles are 32768 px zoom-10 web-mercator squares, named by quadkey.
+    half_world, zoom, size = math.pi * 6378137, 10, 32768
+    pixel = 2 * half_world / 2**zoom / size
+    x, y = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True).transform(lon, lat)
+    half = radius / math.cos(math.radians(lat))
+    col0, col1 = (math.floor((x + side * half + half_world) / pixel) for side in (-1, 1))
+    row0, row1 = (math.floor((half_world - y + side * half) / pixel) for side in (-1, 1))
+    heights = np.zeros((row1 - row0, col1 - col0), dtype="uint8")
+    try:
+        with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_HTTP_CONNECTTIMEOUT=8, GDAL_HTTP_TIMEOUT=25, GDAL_HTTP_MAX_RETRY=1):
+            for tile_y in range(row0 // size, (row1 - 1) // size + 1):
+                for tile_x in range(col0 // size, (col1 - 1) // size + 1):
+                    quadkey = "".join(str((tile_x >> bit & 1) + 2 * (tile_y >> bit & 1)) for bit in range(zoom - 1, -1, -1))
+                    left, right = max(col0, tile_x * size), min(col1, (tile_x + 1) * size)
+                    top, bottom = max(row0, tile_y * size), min(row1, (tile_y + 1) * size)
+                    with rasterio.open(CANOPY_URL.format(quadkey=quadkey)) as tile:
+                        heights[top - row0:bottom - row0, left - col0:right - col0] = tile.read(
+                            1, window=Window(left - tile_x * size, top - tile_y * size, right - left, bottom - top)
+                        )
+    except (RasterioError, ValueError) as exc:
+        print(f"Warning: canopy map unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return None
+    heights[heights > 120] = 0  # No real canopy is this tall; treat as missing data.
+    left, top = col0 * pixel - half_world, half_world - row0 * pixel
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache_path, heights=heights, left=left, top=top, pixel=pixel)
+    except OSError:
+        pass
+    return heights, left, top, pixel
+
+
+def detect_tree_tops(heights: Any, pixel_m: float) -> list[tuple[float, float, float]]:
+    """Find tree tops as (row, col, height) local maxima of a canopy height grid."""
+    import numpy as np
+
+    # Light smoothing separates crowns on the map's whole-meter height steps.
+    smooth = np.pad(heights.astype("float32"), 2, mode="edge")
+    smooth = (smooth[:-2] + 2 * smooth[1:-1] + smooth[2:]) / 4
+    smooth = (smooth[:, :-2] + 2 * smooth[:, 1:-1] + smooth[:, 2:]) / 4
+    center = smooth[1:-1, 1:-1]
+    peak = (center >= MIN_TREE_HEIGHT_M)
+    for i in (-1, 0, 1):
+        for j in (-1, 0, 1):
+            if i or j:
+                peak &= center >= smooth[1 + i:smooth.shape[0] - 1 + i, 1 + j:smooth.shape[1] - 1 + j]
+    rows, cols = np.nonzero(peak)
+    order = np.argsort(-center[rows, cols], kind="stable")
+    # Tallest first; taller trees claim wider space, so one crown is one tree.
+    cell, accepted, tops = 6.0, {}, []
+    for index in order:
+        row, col = int(rows[index]), int(cols[index])
+        height = float(heights[row, col])
+        y, x = row * pixel_m, col * pixel_m
+        cy, cx = int(y // cell), int(x // cell)
+        spacing = min(cell, max(2.5, 0.3 * height))
+        if any(math.hypot(y - v, x - u) < spacing for i in (-1, 0, 1) for j in (-1, 0, 1) for v, u in accepted.get((cy + i, cx + j), ())):
+            continue
+        accepted.setdefault((cy, cx), []).append((y, x))
+        tops.append((row + 0.5, col + 0.5, height))
+    return tops
+
+
+def canopy_trees(canopy: tuple[Any, float, float, float], transformer: Transformer, origin_x: float, origin_y: float, lat: float, radius: int, buildings: list[dict]) -> list[tuple[float, float, float]]:
+    """Detected trees as local (east, north, height), without building false positives."""
+    heights, left, top, pixel = canopy
+    tops = detect_tree_tops(heights, pixel * math.cos(math.radians(lat)))
+    if not tops:
+        return []
+    to_geo = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+    lons, lats = to_geo.transform([left + col * pixel for _, col, _ in tops], [top - row * pixel for row, _, _ in tops])
+    xs, ys = transformer.transform(lons, lats)
+    boxes = []
+    for building in buildings:
+        outline = building["outline"]
+        bx, by = [p[0] for p in outline], [p[1] for p in outline]
+        boxes.append((min(bx), max(bx), min(by), max(by), outline))
+    found = []
+    for x, y, (_, _, height) in zip(xs, ys, tops):
+        east, north = x - origin_x, y - origin_y
+        if math.hypot(east, north) > radius:
+            continue
+        if any(x0 <= east <= x1 and y0 <= north <= y1 and _point_in_polygon(east, north, outline) for x0, x1, y0, y1, outline in boxes):
+            continue
+        found.append((east, north, height))
+    return found
+
+
+def parse_trees(elements: list[dict], transformer: Transformer, origin_x: float, origin_y: float, radius: int, detected: list[tuple[float, float, float]] | None = None) -> list[dict]:
+    """OSM-mapped trees plus trees detected in the canopy height map.
+
+    Without canopy data (detected is None), OSM tree rows and woodland are
+    filled with representative trees instead.
+    """
+    mapped: list[dict] = []
+    filled: list[dict] = []
+    occupied: set[tuple[int, int]] = set()
+
+    def local(point: dict) -> tuple[float, float]:
+        x, y = transformer.transform(point["lon"], point["lat"])
+        return x - origin_x, y - origin_y
+
+    def make(tree_id: str, x: float, y: float, tags: dict, source: str, rng: random.Random) -> dict:
+        height, _ = height_for({"height": tags.get("height", "")})
+        crown, _ = height_for({"height": tags.get("diameter_crown", "")})
+        known = height is not None
+        height = min(height, 100) if known else rng.uniform(7, 12)
+        crown = min(crown, 40) if crown else height * 0.6
+        return {
+            "id": tree_id, "position": [round(x, 2), round(y, 2)],
+            "height_m": round(height, 2), "height_source": "osm_height" if known else "assumed",
+            "crown_diameter_m": round(crown, 2),
+            "leaf_type": tags.get("leaf_type") or None,
+            "species": tags.get("species") or tags.get("genus") or None,
+            "source": source,
+        }
+
+    for el in elements:
+        tags = el.get("tags") or {}
+        if tags.get("natural") == "tree" and "lat" in el and "lon" in el:
+            x, y = local(el)
+            if math.hypot(x, y) <= radius:
+                mapped.append(make(str(el.get("id")), x, y, tags, "osm_tree", random.Random(str(el.get("id")))))
+                occupied.add((math.floor(x / 4), math.floor(y / 4)))
+
+    if detected is not None:
+        by_cell: dict[tuple[int, int], list[dict]] = {}
+        for tree in mapped:
+            x, y = tree["position"]
+            by_cell.setdefault((math.floor(x / 5), math.floor(y / 5)), []).append(tree)
+        for index, (x, y, height) in enumerate(detected):
+            cx, cy = math.floor(x / 5), math.floor(y / 5)
+            near = [tree for i in (-1, 0, 1) for j in (-1, 0, 1) for tree in by_cell.get((cx + i, cy + j), []) if math.dist(tree["position"], (x, y)) < 5]
+            if near:
+                # The same tree in both sources: keep OSM's position, use the detected height.
+                tree = min(near, key=lambda item: math.dist(item["position"], (x, y)))
+                if tree["height_source"] == "assumed":
+                    tree.update(height_m=round(height, 2), height_source="canopy_map", crown_diameter_m=round(max(3, height * 0.6), 2))
+                continue
+            filled.append({
+                "id": f"canopy-{index}", "position": [round(x, 2), round(y, 2)],
+                "height_m": round(height, 2), "height_source": "canopy_map",
+                "crown_diameter_m": round(max(3, height * 0.6), 2),
+                "leaf_type": None, "species": None, "source": "canopy_map",
+            })
+
+    def fill(el: dict, index: int, x: float, y: float, source: str, rng: random.Random) -> None:
+        cx, cy = math.floor(x / 4), math.floor(y / 4)
+        # Do not plant a representative tree on top of an individually mapped one.
+        if math.hypot(x, y) > radius or any((cx + i, cy + j) in occupied for i in (-1, 0, 1) for j in (-1, 0, 1)):
+            return
+        filled.append(make(f"{el.get('id')}-{index}", x, y, el.get("tags") or {}, source, rng))
+
+    for el in elements if detected is None else []:
+        tags = el.get("tags") or {}
+        points = [local(point) for point in el.get("geometry") or [] if point]
+        # Seeded by OSM id so the same site always produces the same trees.
+        rng = random.Random(str(el.get("id")))
+        index = 0
+        if tags.get("natural") == "tree_row" and len(points) >= 2:
+            carry = 0.0
+            for (x1, y1), (x2, y2) in zip(points, points[1:]):
+                length = math.hypot(x2 - x1, y2 - y1)
+                while carry <= length and length > 0:
+                    t = carry / length
+                    fill(el, index, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, "estimated_tree_row", rng)
+                    index += 1
+                    carry += TREE_SPACING_M
+                carry -= length
+        elif (tags.get("natural") == "wood" or tags.get("landuse") == "forest") and len(points) >= 4 and points[0] == points[-1]:
+            polygon = [list(point) for point in points[:-1]]
+            min_x, max_x = max(-radius, min(p[0] for p in polygon)), min(radius, max(p[0] for p in polygon))
+            min_y, max_y = max(-radius, min(p[1] for p in polygon)), min(radius, max(p[1] for p in polygon))
+            if min_x >= max_x or min_y >= max_y:
+                continue
+            step = max(TREE_SPACING_M, math.sqrt((max_x - min_x) * (max_y - min_y) / 8000))
+            for row in range(math.ceil((max_y - min_y) / step)):
+                for col in range(math.ceil((max_x - min_x) / step)):
+                    x = min_x + (col + rng.uniform(0.15, 0.85)) * step
+                    y = min_y + (row + rng.uniform(0.15, 0.85)) * step
+                    if _point_in_polygon(x, y, polygon):
+                        fill(el, index, x, y, "estimated_woodland", rng)
+                        index += 1
+
+    # Mapped trees take priority; thin the others evenly to the cap.
+    room = max(0, MAX_TREES - len(mapped))
+    if len(filled) > room:
+        filled = random.Random(0).sample(filled, room)
+    return mapped[:MAX_TREES] + filled
+
+
+def _terrain_tile(client: httpx.Client, zoom: int, x: int, y: int) -> Any:
+    """One 256x256 AWS Terrain Tile, decoded to meters."""
+    import numpy as np
+    from PIL import Image
+
+    response = client.get(TERRAIN_TILE_URL.format(z=zoom, x=x, y=y))
+    response.raise_for_status()
+    rgb = np.asarray(Image.open(io.BytesIO(response.content)).convert("RGB"), dtype="float64")
+    return rgb[:, :, 0] * 256 + rgb[:, :, 1] + rgb[:, :, 2] / 256 - 32768
+
+
+def detailed_terrain(lat: float, lon: float, radius: int, transformer: Transformer, origin_x: float, origin_y: float) -> dict | None:
+    """About 10 m elevation grid from AWS Terrain Tiles, or None if unavailable."""
+    cache_dir = OSM_CACHE_DIR / "terrain"
+    key = hashlib.sha256(f"{TERRAIN_TILE_URL}|{lat:.6f}|{lon:.6f}|{radius}".encode("utf-8")).hexdigest()
+    cache_path = cache_dir / f"{key}.json"
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if len(cached["elevations_m"]) == cached["n"] ** 2:
+            return cached
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        import numpy as np
+
+        n = round(2 * radius / 10) + 1
+        # Row 0 is the southern edge and column 0 the western edge.
+        offsets = np.linspace(-radius, radius, n)
+        east, north = np.meshgrid(offsets, offsets)
+        inverse = Transformer.from_crs(transformer.target_crs, CRS.from_epsg(4326), always_xy=True)
+        lons, lats = inverse.transform(origin_x + east, origin_y + north)
+        zoom = 15
+        world = 2**zoom * 256
+        # Pixel values sit at pixel centers, hence the half-pixel shift.
+        px = (lons + 180) / 360 * world - 0.5
+        py = (1 - np.arcsinh(np.tan(np.radians(lats))) / math.pi) / 2 * world - 0.5
+        x0, x1 = int(px.min() // 256), int((px.max() + 1) // 256)
+        y0, y1 = int(py.min() // 256), int((py.max() + 1) // 256)
+        tiles = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+        with httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client, ThreadPoolExecutor(max_workers=4) as pool:
+            images = list(pool.map(lambda tile: _terrain_tile(client, zoom, *tile), tiles))
+        width = x1 - x0 + 1
+        mosaic = np.vstack([np.hstack(images[i:i + width]) for i in range(0, len(images), width)])
+        px, py = px - x0 * 256, py - y0 * 256
+        col, row = np.floor(px).astype(int), np.floor(py).astype(int)
+        a, b = px - col, py - row
+        z = (1 - b) * ((1 - a) * mosaic[row, col] + a * mosaic[row, col + 1]) + b * ((1 - a) * mosaic[row + 1, col] + a * mosaic[row + 1, col + 1])
+        if not np.isfinite(z).all() or z.min() < -12000 or z.max() > 9000:
+            raise ValueError("implausible elevation values")
+        low = float(z.min())
+        result = {
+            "status": "terrain_tiles", "n": n, "radius_m": radius,
+            "resolution_note": "About 10 m grid from AWS Terrain Tiles (USGS 3DEP in the US; SRTM and other sources elsewhere); not survey-grade",
+            "elevations_m": [round(v, 2) for v in (z - low).ravel().tolist()], "datum_min_m": round(low, 2),
+        }
+    except (ImportError, httpx.HTTPError, OSError, ValueError, IndexError) as exc:
+        print(f"Warning: detailed terrain unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+def parse_atlas14(text: str) -> dict[str, float]:
+    """24-hour rainfall depth (mm) by return period in years, from NOAA Atlas 14 CSV."""
+    if "millimeters" not in text:
+        raise ValueError("no NOAA Atlas 14 data for this location")
+    years = re.search(r"^by duration for ARI \(years\):,(.+)$", text, re.MULTILINE)
+    depths = re.search(r"^24-hr:,(.+)$", text, re.MULTILINE)
+    if not years or not depths:
+        raise ValueError("unexpected NOAA Atlas 14 response")
+    result = {year.strip(): float(depth) for year, depth in zip(years.group(1).split(","), depths.group(1).split(","))}
+    if any(not 0 < depth < 3000 for depth in result.values()):
+        raise ValueError("implausible rainfall depth")
+    return result
+
+
+def soil_group_shares(areas: list[list[str]], components: list[list[str]]) -> dict[str, float]:
+    """Area share of hydrologic soil groups A-D, from USDA map units and components.
+
+    "Urban land" is pavement and roofs rather than soil, so it is left out here;
+    paved surfaces are counted separately. Dual groups such as B/D use D, the
+    undrained condition.
+    """
+    by_unit: dict[str, dict[str, float]] = {}
+    for mukey, name, percent, group in components:
+        if group and percent and "urban land" not in (name or "").lower():
+            unit = by_unit.setdefault(str(mukey), {})
+            letter = group.strip()[-1].upper()
+            if letter in "ABCD":
+                unit[letter] = unit.get(letter, 0) + float(percent)
+    totals = dict.fromkeys("ABCD", 0.0)
+    for mukey, area in areas:
+        unit = by_unit.get(str(mukey))
+        if unit:
+            for letter, percent in unit.items():
+                totals[letter] += float(area) * percent / sum(unit.values())
+    total = sum(totals.values())
+    if total <= 0:
+        raise ValueError("no soil groups mapped here")
+    return {letter: round(value / total, 4) for letter, value in totals.items()}
+
+
+def _fetch_rainfall(lat: float, lon: float) -> dict[str, Any]:
+    verify: Any = True
+    try:
+        # NOAA's server omits an intermediate certificate. The operating system's
+        # verifier can complete the chain; verification is never turned off.
+        import ssl
+        import truststore
+        verify = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except ImportError:
+        pass
+    with httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0), headers={"User-Agent": USER_AGENT}, verify=verify) as client:
+        response = client.get(ATLAS14_URL, params={"lat": lat, "lon": lon, "data": "depth", "units": "metric", "series": "pds"})
+        response.raise_for_status()
+    return {"depth_24h_mm": parse_atlas14(response.text), "source": "NOAA Atlas 14, 24-hour storm"}
+
+
+def _fetch_soil(lat: float, lon: float, radius: int) -> dict[str, Any]:
+    ring = []
+    for step in range(25):
+        angle = 2 * math.pi * (step % 24) / 24
+        ring.append(f"{lon + radius * math.cos(angle) / (111_320 * math.cos(math.radians(lat))):.6f} {lat + radius * math.sin(angle) / 111_320:.6f}")
+    shape = f"geometry::STGeomFromText('polygon(({','.join(ring)}))',4326)"
+
+    def rows(client: httpx.Client, query: str) -> list[list[str]]:
+        response = client.post(SOIL_URL, data={"query": query, "format": "JSON"})
+        response.raise_for_status()
+        return response.json().get("Table") or []
+
+    with httpx.Client(timeout=httpx.Timeout(25.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+        areas = rows(client, f"SELECT p.mukey, SUM(p.mupolygongeo.STIntersection({shape}).STArea()) FROM mupolygon p WHERE p.mupolygongeo.STIntersects({shape})=1 GROUP BY p.mukey")
+        keys = ",".join(str(int(row[0])) for row in areas)
+        if not keys:
+            raise ValueError("no USDA soil survey here")
+        components = rows(client, f"SELECT mukey, compname, comppct_r, hydgrp FROM component WHERE mukey IN ({keys})")
+    return {"group_shares": soil_group_shares(areas, components), "source": "USDA SSURGO"}
+
+
+def _fetch_impervious(lat: float, lon: float, radius: int, epsg: int, origin_x: float, origin_y: float) -> dict[str, Any]:
+    """Percent paved/roofed surface in ~30 m blocks; row 0 is south, column 0 west."""
+    import numpy as np
+    from PIL import Image
+
+    n = max(4, round(2 * radius / 30))
+    with httpx.Client(timeout=httpx.Timeout(20.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+        response = client.get(IMPERVIOUS_URL, params={
+            "service": "WMS", "version": "1.1.1", "request": "GetMap", "layers": IMPERVIOUS_LAYER, "styles": "",
+            "srs": f"EPSG:{epsg}", "bbox": f"{origin_x - radius},{origin_y - radius},{origin_x + radius},{origin_y + radius}",
+            "width": 3 * n, "height": 3 * n, "format": "image/png",
+        })
+        response.raise_for_status()
+    if "image" not in response.headers.get("content-type", ""):
+        raise ValueError("map server returned no image")
+    image = Image.open(io.BytesIO(response.content))
+    if image.mode != "P" or image.size != (3 * n, 3 * n):
+        raise ValueError("unexpected image format")
+    percent = np.asarray(image).astype("float64")  # The palette index is the percentage.
+    if (percent > 100).any():
+        raise ValueError("no impervious-surface data for part of this area")
+    blocks = percent.reshape(n, 3, n, 3).mean(axis=(1, 3))[::-1]
+    return {"n": n, "percent": [round(v, 1) for v in blocks.ravel().tolist()], "source": "NLCD 2021 impervious surface"}
+
+
+def site_hydrology(lat: float, lon: float, radius: int, epsg: int, origin_x: float, origin_y: float) -> dict[str, Any]:
+    """Rainfall, soil and paved-surface inputs for runoff. US only; missing parts are None."""
+    cache_dir = OSM_CACHE_DIR / "hydrology"
+    # These US datasets can return blank rather than missing data elsewhere.
+    in_us = 18 <= lat <= 72 and -180 <= lon <= -65
+    lower_48 = 24 <= lat <= 50 and -125 <= lon <= -66
+    jobs = {
+        "rainfall": (in_us, lambda: _fetch_rainfall(lat, lon)),
+        "soil": (in_us, lambda: _fetch_soil(lat, lon, radius)),
+        "impervious": (lower_48, lambda: _fetch_impervious(lat, lon, radius, epsg, origin_x, origin_y)),
+    }
+
+    def load(name: str) -> dict[str, Any] | None:
+        available, fetch = jobs[name]
+        if not available:
+            return None
+        key = hashlib.sha256(f"{name}|{lat:.6f}|{lon:.6f}|{radius}".encode("utf-8")).hexdigest()
+        path = cache_dir / f"{name}-{key}.json"
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict):
+                return cached
+        except (OSError, ValueError):
+            pass
+        for attempt in range(2):
+            try:
+                result = fetch()
+                break
+            except httpx.TransportError as exc:  # dropped or timed-out connection: try once more
+                if attempt:
+                    print(f"Warning: {name} data unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+                    return None
+            except (ImportError, httpx.HTTPError, OSError, ValueError, TypeError, KeyError) as exc:
+                print(f"Warning: {name} data unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+                return None
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(result), encoding="utf-8")
+        except OSError:
+            pass
+        return result
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return dict(zip(jobs, pool.map(load, jobs)))
+
+
 def terrain_grid(lat: float, lon: float, radius: int, transformer: Transformer, origin_x: float, origin_y: float) -> dict:
-    # 9x9 points (81 total), within common public OpenTopoData request limits.
+    detailed = detailed_terrain(lat, lon, radius, transformer, origin_x, origin_y)
+    if detailed:
+        return detailed
+    # Fallback: 9x9 points (81 total), within common public OpenTopoData request limits.
     n = 9
     samples = []
     inverse = Transformer.from_crs(transformer.target_crs, CRS.from_epsg(4326), always_xy=True)
@@ -792,8 +1321,20 @@ def generate(req: GenerateRequest):
     epsg = (32600 if lat >= 0 else 32700) + zone
     projection = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
     origin_x, origin_y = projection.transform(lon, lat)
-    elements = query_osm(lat, lon, req.radius_m, req.buildings, req.roads)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        tree_job = pool.submit(query_osm_trees, lat, lon, req.radius_m) if req.trees else None
+        canopy_job = pool.submit(fetch_canopy, lat, lon, req.radius_m) if req.trees else None
+        hydrology_job = pool.submit(site_hydrology, lat, lon, req.radius_m, epsg, origin_x, origin_y)
+        elements = query_osm(lat, lon, req.radius_m, req.buildings, req.roads)
+        tree_elements, tree_status = tree_job.result() if tree_job else ([], "disabled")
+        canopy = canopy_job.result() if canopy_job else None
+        hydrology = hydrology_job.result()
     buildings, roads = parse_osm(elements, projection, origin_x, origin_y)
+    detected = canopy_trees(canopy, projection, origin_x, origin_y, lat, req.radius_m, buildings) if canopy else None
+    trees = parse_trees(tree_elements, projection, origin_x, origin_y, req.radius_m, detected)
+    if canopy:
+        tree_status = "available"
+    tree_source = "disabled" if not req.trees else "canopy_map" if canopy else "osm_only"
     osm_status = "available" if elements or not (req.buildings or req.roads) else "unavailable_fallback"
     # Editable model geometry comes only from OSM. Add independent approximate
     # footprint centroids to aim optional Street View / Google 3D at a building.
@@ -805,15 +1346,17 @@ def generate(req: GenerateRequest):
             b_lon, b_lat = inverse.transform(origin_x + sum(xs)/len(xs), origin_y + sum(ys)/len(ys))
             building["lat"] = round(b_lat, 7)
             building["lon"] = round(b_lon, 7)
-    terrain = terrain_grid(lat, lon, req.radius_m, projection, origin_x, origin_y) if req.terrain else {"status": "disabled", "n": 2, "radius_m": req.radius_m, "elevations_m": [0, 0, 0, 0], "datum_min_m": None, "resolution_note": "Terrain layer disabled"}
+    terrain = terrain_grid(lat, lon, req.radius_m, projection, origin_x, origin_y) if req.terrain or req.topography else {"status": "disabled", "n": 2, "radius_m": req.radius_m, "elevations_m": [0, 0, 0, 0], "datum_min_m": None, "resolution_note": "Terrain layer disabled"}
     wind = current_wind(lat, lon)
     return {
         "location": {"address": label, "lat": lat, "lon": lon, "radius_m": req.radius_m, "projected_crs": f"EPSG:{epsg}", "local_origin_easting": round(origin_x, 3), "local_origin_northing": round(origin_y, 3)},
         "buildings": buildings,
         "roads": roads,
+        "trees": trees,
+        "hydrology": hydrology,
         "terrain": terrain,
         "wind": wind,
-        "metadata": {"building_count": len(buildings), "road_count": len(roads), "elapsed_s": round(time.monotonic() - start, 2), "osm_status": osm_status, "osm_note": "OpenStreetMap geometry was unavailable; showing the geocoded site without buildings or roads." if osm_status == "unavailable_fallback" else None, "osm_license": "© OpenStreetMap contributors (ODbL)", "limitations": "Building relation multipolygons are not yet handled; untagged heights are unknown, not measured."},
+        "metadata": {"building_count": len(buildings), "road_count": len(roads), "tree_count": len(trees), "mapped_tree_count": sum(t["source"] == "osm_tree" for t in trees), "detected_tree_count": sum(t["source"] == "canopy_map" for t in trees), "tree_status": tree_status, "tree_source": tree_source, "elapsed_s": round(time.monotonic() - start, 2), "osm_status": osm_status, "osm_note": "OpenStreetMap geometry was unavailable; showing the geocoded site without buildings or roads." if osm_status == "unavailable_fallback" else None, "osm_license": "© OpenStreetMap contributors (ODbL)", "limitations": "Building relation multipolygons are not yet handled; untagged heights are unknown, not measured. Trees are detected from a satellite-derived canopy height map (Meta/WRI CHM v2), not surveyed; crown widths are estimated from height. If that map is unavailable, trees in OSM rows and woodland are representative placements with assumed sizes."},
     }
 
 
