@@ -18,6 +18,26 @@ import './style.css';
 
 const DEFAULT_ADDRESS = 'University of Maryland, College Park';
 
+// Backend address. Empty (the default) means the same site: Vite's dev proxy locally,
+// Vercel's /api rewrite in production. Set VITE_API_URL only if the API is hosted elsewhere.
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const apiUrl = path => API_BASE + path;
+// Hosted serverless functions reject request bodies over 4.5 MB.
+const HOSTED_UPLOAD_LIMIT = 4.4 * 1024 * 1024;
+
+// Large photos are resized in the browser before upload. The backend reduces every
+// photo to 512 px anyway, so a 2048 px copy gives the same result and stays under the limit.
+async function uploadableImage(file) {
+  if (file.size <= 4 * 1024 * 1024) return file;
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close?.();
+  return await new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Could not resize the photo')), 'image/jpeg', .9));
+}
+
 async function readApiResponse(response) {
   const body = await response.text();
   let data = null;
@@ -1159,7 +1179,8 @@ function App() {
     setLoading(true);
     try{
       const file=photoFiles[activePhoto];
-      const response=await fetch(`/api/image-to-3d?method=${facadeMethod}`,{method:'POST',headers:{'Content-Type':file.type},body:file});
+      const upload=await uploadableImage(file);
+      const response=await fetch(apiUrl(`/api/image-to-3d?method=${facadeMethod}`),{method:'POST',headers:{'Content-Type':upload.type},body:upload});
       const data=await readApiResponse(response);
       if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:`HTTP ${response.status}`);
       setFacadeResult(data);setFacadeBuildingId(selected.id);setViewMode('massing');
@@ -1210,7 +1231,7 @@ function App() {
   async function generate(event) {
     event.preventDefault(); setLoading(true);setError('');setSelected(null);setFacadeBuildingId(null);setFacadeResult(null);
     try {
-      const response=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address,radius_m:radius, ...layers})});
+      const response=await fetch(apiUrl('/api/generate'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({address,radius_m:radius, ...layers})});
       const data=await readApiResponse(response);
       if(!response.ok) throw new Error(typeof data.detail==='string'?data.detail:`HTTP ${response.status}`);
       // Keep the boundary when the same place is regenerated; it is relative to the site center.
@@ -1225,7 +1246,7 @@ function App() {
     if (!model) { setError('Generate the address-based site model first.'); return; }
     setLoading(true); setError('');
     try {
-      const response = await fetch('/api/simulate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:siteModel, weather_file:weatherResult?.filename || null, run_energyplus:true, run_radiance:true, solar_hour:solarHour})});
+      const response = await fetch(apiUrl('/api/simulate'), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:siteModel, weather_file:weatherResult?.filename || null, run_energyplus:true, run_radiance:true, solar_hour:solarHour})});
       const data = await readApiResponse(response);
       if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
       setAnalysisResult(data);
@@ -1236,7 +1257,7 @@ function App() {
     if (!model) { setError('Generate the address-based site model first.'); return; }
     setLoading(true); setError('');
     try {
-      const response = await fetch('/api/weather/download', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({latitude:model.location.lat, longitude:model.location.lon, label:model.location.address})});
+      const response = await fetch(apiUrl('/api/weather/download'), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({latitude:model.location.lat, longitude:model.location.lon, label:model.location.address})});
       const data = await readApiResponse(response);
       if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
       setWeatherResult(data);
@@ -1248,9 +1269,10 @@ function App() {
   }
   async function uploadWeather() {
     if (!epwFile) { setError('Choose the .epw file you downloaded from EPWMap first.'); return; }
+    if (import.meta.env.PROD && epwFile.size > HOSTED_UPLOAD_LIMIT) { setError('This EPW file is larger than the 4.5 MB the hosted version accepts. Use a smaller EPW (most are 1–2 MB) or run the app locally.'); return; }
     setLoading(true); setError('');
     try {
-      const response = await fetch(`/api/weather/upload?filename=${encodeURIComponent(epwFile.name)}`, {method:'PUT', headers:{'Content-Type':'application/octet-stream'}, body:epwFile});
+      const response = await fetch(apiUrl(`/api/weather/upload?filename=${encodeURIComponent(epwFile.name)}`), {method:'PUT', headers:{'Content-Type':'application/octet-stream'}, body:epwFile});
       const data = await readApiResponse(response);
       if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
       setWeatherResult(data);
@@ -1261,7 +1283,7 @@ function App() {
     if (!model) { setError('Generate the address-based site model first.'); return; }
     setLoading(true); setError('');
     try {
-      const response = await fetch('/api/analyze-focused', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:siteModel, scope:focusScope, building_ids:focusBuildingIds, center_east_m:Number(focusEast), center_north_m:Number(focusNorth), width_m:Number(focusWidth), depth_m:Number(focusDepth), polygon:drawingPoints, grid_size:focusScope === 'all' ? 18 : 28, solar_hour:solarHour})});
+      const response = await fetch(apiUrl('/api/analyze-focused'), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model:siteModel, scope:focusScope, building_ids:focusBuildingIds, center_east_m:Number(focusEast), center_north_m:Number(focusNorth), width_m:Number(focusWidth), depth_m:Number(focusDepth), polygon:drawingPoints, grid_size:focusScope === 'all' ? 18 : 28, solar_hour:solarHour})});
       const data = await readApiResponse(response);
       if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
       setFocusedAnalysis(data);
@@ -1273,8 +1295,9 @@ function App() {
     if(!imageFile){setError('Choose a JPG, PNG or WebP image first.');return;}
     setLoading(true);
     try {
-      const response=await fetch(`/api/image-to-3d?method=${imageMethod}`,{
-        method:'POST',headers:{'Content-Type':imageFile.type},body:imageFile
+      const upload=await uploadableImage(imageFile);
+      const response=await fetch(apiUrl(`/api/image-to-3d?method=${imageMethod}`),{
+        method:'POST',headers:{'Content-Type':upload.type},body:upload
       });
       const data=await readApiResponse(response);
       if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:`HTTP ${response.status}`);
