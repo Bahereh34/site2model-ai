@@ -10,8 +10,10 @@ import os
 import random
 import re
 import csv
+import ctypes
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import io
@@ -36,6 +38,21 @@ BACKEND_DIR = Path(__file__).resolve().parent
 # Keep the Geoapify credential on the server.  The frontend should only call
 # this API and must never receive the provider key.
 load_dotenv(BACKEND_DIR / ".env")
+
+
+def load_expat() -> None:
+    """rasterio needs libexpat, which small Linux servers such as Vercel lack; use the copy in native/ there."""
+    if not sys.platform.startswith("linux"):
+        return
+    for name in ("libexpat.so.1", str(BACKEND_DIR / "native" / "libexpat.so.1")):
+        try:
+            ctypes.CDLL(name)
+            return
+        except OSError as exc:
+            print(f"Warning: could not load {name}: {exc}")
+
+
+load_expat()
 
 app = FastAPI(title="Site2Model AI API", version="0.1.0")
 app.add_middleware(
@@ -681,7 +698,8 @@ def fetch_lidar(lat: float, lon: float, radius: int, epsg: int) -> dict[str, Any
         from rasterio.vrt import WarpedVRT
         from rasterio.warp import transform_bounds
         from rasterio.transform import from_origin
-    except ImportError:
+    except ImportError as exc:
+        print(f"Warning: lidar heights need rasterio: {exc}")
         return None
     crs = f"EPSG:{epsg}"
     x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(lon, lat)
