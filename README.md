@@ -1,4 +1,4 @@
-# Site2Model AI — Geoapify + OSM + user-owned photo façade MVP
+# Site2Model AI — Geoapify + OSM 
 
 This is an updated version of the working image-and-address application. There is **no Google Maps API**.
 
