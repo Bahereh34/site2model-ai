@@ -1,12 +1,15 @@
 // Full-page analysis report: storm runoff, sun & shade and site summary, with charts.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { flowAccumulation, runoff, runoffMap } from './runoff.js';
+import { runoff } from './runoff.js';
+import { RoutesDiagram, SiteDiagram, WatershedDiagram } from './diagrams.jsx';
+import { acres, cubicFeet, feet, ft, ft2, ft3, inches, miles, rainIn, rainMm, solarBtu } from './units.js';
 import { solarMap, solarPosition, sunTimes } from './solar.js';
 
 const C = {blue:'#257de0', orange:'#f47230', aqua:'#00b894', blueLight:'#84b9f3', blueDark:'#1757ac', grid:'#e3eaec', axis:'#c9d4d7', text:'#14282e', muted:'#60757a'};
-const RUNOFF_RAMP=['#cce3fd','#9dc8f7','#6aabf1','#338ced','#2370cd','#1757ac','#0e3d7e'];
-const SOLAR_RAMP=['#fff4d9','#fde3a7','#f9c06f','#f39a42','#e0702a','#b84a1a','#7a2a0c'];
+export const SOLAR_RAMP=['#fff4d9','#fde3a7','#f9c06f','#f39a42','#e0702a','#b84a1a','#7a2a0c'];
 const fmt = (v, d=0) => Number(v).toLocaleString(undefined, {maximumFractionDigits:d, minimumFractionDigits:d});
+// Short axis numbers: 1500000 -> 1.5M.
+const compact = v => Number(v).toLocaleString(undefined, {notation:'compact', maximumFractionDigits:1});
 const clock = h => `${String(Math.floor(h)).padStart(2,'0')}:${String(Math.round(h%1*60)%60).padStart(2,'0')}`;
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -53,7 +56,7 @@ function BarChart({ data, color=C.blue, emphasis=C.blueDark, format=v=>fmt(v), y
   </svg>{t.el}</div>;
 }
 
-function GroupedBars({ categories, series, format=v=>fmt(v), yLabel, height=250, valueLabel=v=>fmt(v) }) {
+export function GroupedBars({ categories, series, format=v=>fmt(v), yLabel, height=250, valueLabel=v=>fmt(v) }) {
   const t = useTip(), max = niceMax(Math.max(...series.flatMap(s=>s.values), 0)), ih = height - PAD.t - PAD.b, step = (W - PAD.l - PAD.r) / categories.length;
   const bw = Math.min(24, (step*.7 - 2*(series.length-1)) / series.length);
   return <div className="chart" ref={t.box}>
@@ -92,34 +95,34 @@ function Legend({ items }) {
   return <div className="chartLegend">{items.map(([name,color]) => <span key={name}><i style={{background:color}}/>{name}</span>)}</div>;
 }
 
-function CoverBars({ rows }) {
+export function CoverBars({ rows }) {
   const t = useTip();
   const parts = [['Paved and roofed','#5c6b70'],['Ground under trees','#008a17'],['Open ground','#f2a600']];
   return <div className="chart coverBars" ref={t.box}>
     <Legend items={parts}/>
     {rows.map(r => { const vals = [r.cover.paved_m2, r.cover.tree_ground_m2, r.cover.open_ground_m2], total = vals.reduce((a,b)=>a+b,0) || 1;
-      return <div className="coverRow" key={r.label}><span>{r.label}</span><div className="coverStack">{vals.map((v,i) => v > 0 && <em key={i} style={{flexGrow:v, background:parts[i][1]}} onMouseMove={e=>t.show(e, `${r.label} · ${parts[i][0]}: ${fmt(v/total*100)}% (${fmt(v)} m²)`)} onMouseLeave={t.hide}/>)}</div><b>{fmt(vals[0]/total*100)}% paved</b></div>; })}
+      return <div className="coverRow" key={r.label}><span>{r.label}</span><div className="coverStack">{vals.map((v,i) => v > 0 && <em key={i} style={{flexGrow:v, background:parts[i][1]}} onMouseMove={e=>t.show(e, `${r.label} · ${parts[i][0]}: ${fmt(v/total*100)}% (${ft2(v)} ft²)`)} onMouseLeave={t.hide}/>)}</div><b>{fmt(vals[0]/total*100)}% paved</b></div>; })}
     {t.el}</div>;
 }
 
-function Stat({ label, value, note }) { return <div className="statTile"><span>{label}</span><b>{value}</b>{note && <small>{note}</small>}</div>; }
+export function Stat({ label, value, note }) { return <div className="statTile"><span>{label}</span><b>{value}</b>{note && <small>{note}</small>}</div>; }
 
-function Figure({ title, caption, children, wide }) {
-  return <figure className={wide ? 'figure wide' : 'figure'}><figcaption><h3>{title}</h3>{caption && <p>{caption}</p>}</figcaption>{children}</figure>;
+export function Figure({ title, caption, children, wide, full }) {
+  return <figure className={`figure${wide ? ' wide' : ''}${full ? ' full' : ''}`}><figcaption><h3>{title}</h3>{caption && <p>{caption}</p>}</figcaption>{children}</figure>;
 }
 
-function TableView({ head, rows }) {
+export function TableView({ head, rows }) {
   return <details className="tableView"><summary>Show data table</summary><table><thead><tr>{head.map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{rows.map((r,i)=><tr key={i}>{r.map((c,j)=><td key={j}>{c}</td>)}</tr>)}</tbody></table></details>;
 }
 
 // ---------- plan maps (canvas) ----------
-function rampColor(ramp, t) {
+export function rampColor(ramp, t) {
   const x = Math.max(0, Math.min(1, t)) * (ramp.length-1), i = Math.min(ramp.length-2, Math.floor(x)), f = x - i;
   const a = ramp[i].match(/\w\w/g).map(h=>parseInt(h,16)), b = ramp[i+1].match(/\w\w/g).map(h=>parseInt(h,16));
   return a.map((v,k)=>Math.round(v + (b[k]-v)*f));
 }
 
-function PlanMap({ grid, ramp, max, buildings, site, flow, legend }) {
+function PlanMap({ grid, ramp, max, buildings, site, siteColor = '#ef8e3d', legend }) {
   const canvas = useRef();
   useEffect(() => {
     const cv = canvas.current; if (!cv || !grid) return;
@@ -127,21 +130,22 @@ function PlanMap({ grid, ramp, max, buildings, site, flow, legend }) {
     cv.width = cv.height = S; g.clearRect(0,0,S,S);
     const px = (e, nn) => [(e + radius) / (2*radius) * S, (radius - nn) / (2*radius) * S];
     for (let i=0;i<n*n;i++) { const v = grid.values[i]; if (Number.isNaN(v)) continue; const [r,gg,b] = rampColor(ramp, v/max); g.fillStyle = `rgb(${r},${gg},${b})`; g.fillRect((i%n)*cell, (n-1-Math.floor(i/n))*cell, cell+.6, cell+.6); }
-    if (flow) {
-      const {n:fn, radius:fr, step, flow:f, down} = flow, vals = Array.from(f).filter(v=>v>0).sort((a,b)=>a-b), lim = vals[Math.floor(vals.length*.97)] ?? Infinity;
-      g.strokeStyle = '#0e3d7e'; g.lineCap = 'round';
-      for (let i=0;i<f.length;i++) { if (down[i] < 0 || f[i] < lim) continue; const a = px(-fr+(i%fn)*step, -fr+Math.floor(i/fn)*step), b = px(-fr+(down[i]%fn)*step, -fr+Math.floor(down[i]/fn)*step); g.lineWidth = f[i] > lim*6 ? 3 : f[i] > lim*2 ? 2 : 1.1; g.beginPath(); g.moveTo(...a); g.lineTo(...b); g.stroke(); }
-    }
     g.lineWidth = .8; g.strokeStyle = 'rgba(20,40,46,.75)'; g.fillStyle = 'rgba(245,244,238,.85)';
     for (const b of buildings) { if (!b.outline || b.outline.length < 3) continue; g.beginPath(); b.outline.forEach((p,k)=>{const [x,y]=px(...p); k?g.lineTo(x,y):g.moveTo(x,y);}); g.closePath(); g.fill(); g.stroke(); }
-    if (site?.length > 2) { g.setLineDash([6,4]); g.lineWidth = 2.2; g.strokeStyle = '#ef8e3d'; g.beginPath(); site.forEach((p,k)=>{const [x,y]=px(...p); k?g.lineTo(x,y):g.moveTo(x,y);}); g.closePath(); g.stroke(); g.setLineDash([]); }
+    if (site?.length > 2) {
+      // A white band under the dashes keeps the boundary visible on any map color.
+      g.beginPath(); site.forEach((p,k)=>{const [x,y]=px(...p); k?g.lineTo(x,y):g.moveTo(x,y);}); g.closePath(); g.lineJoin = 'round';
+      g.lineWidth = 5.5; g.strokeStyle = '#fff'; g.stroke(); g.setLineDash([7,4]); g.lineWidth = 2.8; g.strokeStyle = siteColor; g.stroke(); g.setLineDash([]);
+      const spots = site.map(p=>px(...p)), x = Math.max(45, Math.min(S-45, (Math.min(...spots.map(q=>q[0]))+Math.max(...spots.map(q=>q[0])))/2)), top = Math.min(...spots.map(q=>q[1])), y = top > 24 ? top-9 : Math.max(...spots.map(q=>q[1]))+20;
+      g.font = '700 13px system-ui'; g.textAlign = 'center'; g.lineWidth = 4; g.strokeStyle = '#fff'; g.strokeText('Project site', x, y); g.fillStyle = C.text; g.fillText('Project site', x, y);
+    }
     g.fillStyle = C.text; g.font = '700 14px system-ui'; g.textAlign = 'center'; g.fillText('N', S-24, 26); g.beginPath(); g.moveTo(S-24, 32); g.lineTo(S-30, 46); g.lineTo(S-18, 46); g.closePath(); g.fill();
-    const bar = Math.pow(10, Math.floor(Math.log10(radius/2))), w = bar / (2*radius) * S; g.fillRect(16, S-22, w, 4); g.textAlign = 'left'; g.font = '11px system-ui'; g.fillText(`${bar} m`, 16, S-28);
-  }, [grid, ramp, max, buildings, site, flow]);
+    const limit = feet(radius)/2, p = 10 ** Math.floor(Math.log10(limit)), bar = p * (limit >= 5*p ? 5 : limit >= 2*p ? 2 : 1), w = bar / feet(2*radius) * S; g.fillRect(16, S-22, w, 4); g.textAlign = 'left'; g.font = '11px system-ui'; g.fillText(`${fmt(bar)} ft`, 16, S-28);
+  }, [grid, ramp, max, buildings, site, siteColor]);
   return <div className="planMap"><canvas ref={canvas}/>{legend}</div>;
 }
 
-function RampLegend({ ramp, max, unit, digits=0 }) {
+export function RampLegend({ ramp, max, unit, digits=0 }) {
   return <div className="rampLegend"><div style={{background:`linear-gradient(90deg,${ramp.join(',')})`}}/><p><span>0</span><span>{fmt(max/2,digits)}</span><span>{fmt(max,digits)} {unit}</span></p></div>;
 }
 
@@ -155,95 +159,100 @@ export function ReportPage({ onClose, initialTab='runoff', ...p }) {
       <div><strong>Site analysis report</strong><span>{p.model.location.address}</span></div>
       <button className="backButton" onClick={()=>window.print()}>Print / save PDF</button>
     </header>
-    <nav className="reportTabs">{[['runoff','Storm runoff'],['sun','Sun & shade'],['summary','Site summary']].map(([k,label]) => <button key={k} className={tab===k?'on':''} onClick={()=>setTab(k)}>{label}</button>)}</nav>
+    <nav className="reportTabs">{[['runoff','Storm runoff'],['routes','Walking & car routes'],['sun','Sun & shade'],['summary','Site summary']].map(([k,label]) => <button key={k} className={tab===k?'on':''} onClick={()=>setTab(k)}>{label}</button>)}</nav>
     <div className="reportBody">
       {tab === 'runoff' && <RunoffReport {...p}/>}
+      {tab === 'routes' && <RoutesReport {...p}/>}
       {tab === 'sun' && <SunReport {...p}/>}
       {tab === 'summary' && <SummaryReport {...p}/>}
     </div>
   </div>;
 }
 
-function RunoffReport({ model, siteModel, groundCover, soilShares, mappedSoil, storms, stormKey, rainDepth, coverAfter, unmapped, sitePoints, siteClosed }) {
+function RunoffReport({ model, siteModel, groundCover, soilShares, mappedSoil, storms, stormKey, rainDepth, sitePoints, siteClosed, siteMetrics, watershed, watersheds, siteWater, drainage, siteTopo, siteLines, siteRunoff, onDrawSite }) {
   const study = runoff(groundCover.study, soilShares, rainDepth);
   const before = groundCover.siteBefore && runoff(groundCover.siteBefore, soilShares, rainDepth), after = groundCover.siteAfter && runoff(groundCover.siteAfter, soilShares, rainDepth);
-  const stormList = storms ? Object.entries(storms).filter(([y])=>Number(y)<=100).map(([y,mm])=>({label:`${y}-yr`, rain:mm, key:y})) : [25,50,75,100,150,200].map(mm=>({label:`${mm} mm`, rain:mm, key:String(mm)}));
+  const stormList = storms ? Object.entries(storms).filter(([y])=>Number(y)<=100).map(([y,mm])=>({label:`${y}-yr`, rain:mm, key:y})) : [1,2,3,4,6,8].map(d=>({label:`${d} in`, rain:rainMm(d), key:String(d)}));
   const selectedKey = storms && storms[stormKey] ? stormKey : null;
   const byStorm = stormList.map(s => ({...s, study:runoff(groundCover.study, soilShares, s.rain), before:groundCover.siteBefore && runoff(groundCover.siteBefore, soilShares, s.rain), after:groundCover.siteAfter && runoff(groundCover.siteAfter, soilShares, s.rain)}));
-  const soils = ['A','B','C','D'].map(g => ({label:`Soil ${g}`, value:runoff(groundCover.study, {[g]:1}, rainDepth).depth_mm, emphasis:mappedSoil ? (mappedSoil[g]||0) >= .5 : g === 'C'}));
-  const map = useMemo(() => coverAfter ? runoffMap(coverAfter, unmapped, soilShares, rainDepth, model.location.radius_m, 220) : null, [coverAfter, unmapped, soilShares, rainDepth, model]);
-  const flow = useMemo(() => map && flowAccumulation(model.terrain, map), [map, model]);
+  const soils = ['A','B','C','D'].map(g => ({label:`Soil ${g}`, value:inches(runoff(groundCover.study, {[g]:1}, rainDepth).depth_mm), emphasis:mappedSoil ? (mappedSoil[g]||0) >= .5 : g === 'C'}));
   const paved = groundCover.study.paved_m2 / groundCover.study.area_m2;
   return <>
     <section className="statRow">
-      <Stat label="Design storm (24 h)" value={`${fmt(rainDepth)} mm`} note={selectedKey ? `${selectedKey}-year return period` : 'custom rainfall'}/>
-      <Stat label="Study area runoff" value={`${fmt(study.volume_m3)} m³`} note={`≈ ${fmt(study.volume_m3/2500,1)} Olympic pools`}/>
-      <Stat label="Runoff depth" value={`${fmt(study.depth_mm)} mm`} note={`${fmt(study.share_of_rain*100)}% of the rain runs off`}/>
+      <Stat label="Design storm (24 h)" value={`${rainIn(rainDepth)} in`} note={selectedKey ? `${selectedKey}-year return period` : 'custom rainfall'}/>
+      <Stat label="Study area runoff" value={`${ft3(study.volume_m3)} ft³`} note={`≈ ${fmt(study.volume_m3/2500,1)} Olympic pools`}/>
+      <Stat label="Runoff depth" value={`${rainIn(study.depth_mm)} in`} note={`${fmt(study.share_of_rain*100)}% of the rain runs off`}/>
       <Stat label="Paved and roofed" value={`${fmt(paved*100)}%`} note="of the study area"/>
-      {after && <Stat label="Project site change" value={`${after.volume_m3-before.volume_m3>0?'+':''}${fmt(after.volume_m3-before.volume_m3)} m³`} note={`${fmt(before.volume_m3)} → ${fmt(after.volume_m3)} m³`}/>}
+      {after && <Stat label="Project site change" value={`${after.volume_m3-before.volume_m3>0?'+':''}${ft3(after.volume_m3-before.volume_m3)} ft³`} note={`${ft3(before.volume_m3)} → ${ft3(after.volume_m3)} ft³`}/>}
     </section>
     <div className="figureGrid">
-      <Figure title="Where the water goes" caption="Runoff depth for the selected storm, with downhill flow paths (dark lines). Buildings shown in white, project site dashed." wide>
-        {map ? <PlanMap grid={{n:map.n, radius:map.radius, values:map.depth}} ramp={RUNOFF_RAMP} max={rainDepth} buildings={siteModel.buildings} site={siteClosed ? sitePoints : null} flow={flow}
-          legend={<><RampLegend ramp={RUNOFF_RAMP} max={rainDepth} unit="mm runoff"/>{!flow && <p className="figNote">Flow paths need detailed terrain; this site has no elevation data.</p>}</>}/> : <p className="figNote">No ground cover data.</p>}
+      <Figure title="Watershed diagram" caption="Rain that falls anywhere in one color flows to the same outlet. Blue lines show where water gathers; thicker means more land uphill." full>
+        {watersheds ? <WatershedDiagram study={watersheds} drainage={drainage} official={watershed.data.official} year={watershed.data.year} siteModel={siteModel} site={siteClosed ? sitePoints : null}/>
+          : watershed.error ? <><p className="figNote">{watershed.error}</p><button className="backButton" onClick={watershed.onRetry}>Try again</button></> : <p className="calculating">Tracing watersheds…</p>}
       </Figure>
+      <Figure title="Selected area" caption="Detailed drainage plan of your project site: 1 ft contours, the direction water runs, and where it enters and leaves." full>
+        {!siteClosed ? <div className="calculating"><p>Select an area to see its detailed drainage plan.</p><button className="backButton" onClick={onDrawSite}>Draw site boundary in 3D</button></div>
+          : siteLines && siteRunoff && siteWater ? <SiteDiagram points={sitePoints} area={siteMetrics.area} lines={siteLines} arrows={siteRunoff} topo={siteTopo.data} water={siteWater} made={after.volume_m3} drainage={drainage} siteModel={siteModel}/>
+          : siteTopo.error || watershed.error ? <p className="figNote">{siteTopo.error || watershed.error}</p> : <p className="calculating">Drawing the site…</p>}
+      </Figure>
+    </div>
+    <details className="moreCharts"><summary>More runoff charts: storms, ground cover, before and after, soil</summary><div className="figureGrid">
       <Figure title="Runoff for each design storm" caption={`Study area runoff volume. ${selectedKey ? 'The selected storm is highlighted.' : ''}`}>
-        <BarChart data={byStorm.map(s=>({label:s.label, value:s.study.volume_m3, emphasis:s.key===selectedKey}))} yLabel="m³" format={v=>fmt(v)} valueLabel={v=>`${fmt(v)} m³`}
-          tipText={d=>{const s=byStorm.find(b=>b.label===d.label);return `${d.label} storm, ${fmt(s.rain)} mm rain → ${fmt(s.study.volume_m3)} m³ (${fmt(s.study.share_of_rain*100)}%)`;}}/>
-        <TableView head={['Storm','Rain (mm)','Runoff (m³)','Runoff (mm)','% of rain']} rows={byStorm.map(s=>[s.label, fmt(s.rain), fmt(s.study.volume_m3), fmt(s.study.depth_mm), `${fmt(s.study.share_of_rain*100)}%`])}/>
+        <BarChart data={byStorm.map(s=>({label:s.label, value:cubicFeet(s.study.volume_m3), emphasis:s.key===selectedKey}))} yLabel="ft³" format={compact} valueLabel={v=>`${fmt(v)} ft³`}
+          tipText={d=>{const s=byStorm.find(b=>b.label===d.label);return `${d.label} storm, ${rainIn(s.rain)} in rain → ${ft3(s.study.volume_m3)} ft³ (${fmt(s.study.share_of_rain*100)}%)`;}}/>
+        <TableView head={['Storm','Rain (in)','Runoff (ft³)','Runoff (in)','% of rain']} rows={byStorm.map(s=>[s.label, rainIn(s.rain), ft3(s.study.volume_m3), rainIn(s.study.depth_mm), `${fmt(s.study.share_of_rain*100)}%`])}/>
       </Figure>
       <Figure title="Rain vs runoff" caption="How much of each storm's rain becomes runoff (depth over the study area).">
-        <GroupedBars categories={byStorm.map(s=>s.label)} series={[{name:'Rain', color:C.blueLight, values:byStorm.map(s=>s.rain)},{name:'Runoff', color:C.blueDark, values:byStorm.map(s=>s.study.depth_mm)}]} yLabel="mm" valueLabel={v=>`${fmt(v)} mm`}/>
+        <GroupedBars categories={byStorm.map(s=>s.label)} series={[{name:'Rain', color:C.blueLight, values:byStorm.map(s=>inches(s.rain))},{name:'Runoff', color:C.blueDark, values:byStorm.map(s=>inches(s.study.depth_mm))}]} yLabel="in" format={v=>fmt(v,1)} valueLabel={v=>`${fmt(v,2)} in`}/>
       </Figure>
       <Figure title="Ground cover" caption="Paved and roofed ground sheds almost all rain; trees and open ground soak much of it up.">
         <CoverBars rows={[{label:'Study area', cover:groundCover.study}, ...(groundCover.siteBefore ? [{label:'Site before', cover:groundCover.siteBefore},{label:'Site after', cover:groundCover.siteAfter}] : [])]}/>
       </Figure>
       {groundCover.siteBefore ? <Figure title="Project site: before vs after" caption="Runoff from the project site for each storm, existing conditions vs your design.">
-        <GroupedBars categories={byStorm.map(s=>s.label)} series={[{name:'Before', color:C.blueLight, values:byStorm.map(s=>s.before.volume_m3)},{name:'After', color:C.blueDark, values:byStorm.map(s=>s.after.volume_m3)}]} yLabel="m³" valueLabel={v=>`${fmt(v)} m³`}/>
-        <TableView head={['Storm','Before (m³)','After (m³)','Change (m³)']} rows={byStorm.map(s=>[s.label, fmt(s.before.volume_m3), fmt(s.after.volume_m3), fmt(s.after.volume_m3-s.before.volume_m3)])}/>
+        <GroupedBars categories={byStorm.map(s=>s.label)} series={[{name:'Before', color:C.blueLight, values:byStorm.map(s=>cubicFeet(s.before.volume_m3))},{name:'After', color:C.blueDark, values:byStorm.map(s=>cubicFeet(s.after.volume_m3))}]} yLabel="ft³" format={compact} valueLabel={v=>`${fmt(v)} ft³`}/>
+        <TableView head={['Storm','Before (ft³)','After (ft³)','Change (ft³)']} rows={byStorm.map(s=>[s.label, ft3(s.before.volume_m3), ft3(s.after.volume_m3), ft3(s.after.volume_m3-s.before.volume_m3)])}/>
       </Figure> : <Figure title="Project site: before vs after"><p className="figNote">Draw a project site boundary (Site tab) to compare runoff before and after your design.</p></Figure>}
       <Figure title="Effect of soil type" caption={`Runoff depth for the selected storm on each soil drainage group. ${mappedSoil ? 'Highlighted: the dominant mapped soil.' : 'Highlighted: the assumed soil (C).'}`}>
-        <BarChart data={soils} yLabel="mm" valueLabel={v=>`${fmt(v)} mm`} tipText={d=>`${d.label}: ${fmt(d.value)} mm runoff`}/>
+        <BarChart data={soils} yLabel="in" format={v=>fmt(v,1)} valueLabel={v=>`${fmt(v,2)} in`} tipText={d=>`${d.label}: ${fmt(d.value,2)} in runoff`}/>
       </Figure>
-    </div>
+    </div></details>
     <p className="methodFoot">USDA NRCS Curve Number method (TR-55), area-weighted. Event runoff volume only; not peak flow or a drainage design. Rainfall: NOAA Atlas 14. Soils: USDA SSURGO. Paving: NLCD + OpenStreetMap.</p>
   </>;
 }
 
-function SunReport({ model, siteModel, unknownHeight, includeTrees, solarDate, solarHour, sitePoints, siteClosed }) {
+function SunReport({ model, siteModel, solarInput, solarDate, solarHour, sitePoints, siteClosed }) {
   const [data, setData] = useState(null);
-  const lat = model.location.lat, radius = model.location.radius_m;
+  const {lat, lon} = model.location, {sky, climate} = solarInput, weather = sky === 'epw' ? `EPW weather file, ${climate.epw.station}` : sky === 'typical' ? 'typical weather' : 'clear sky';
   useEffect(() => {
     setData(null);
     const id = setTimeout(() => {
-      const base = {terrain:siteModel.terrain, buildings:siteModel.buildings, trees:includeTrees ? (siteModel.trees||[]) : [], unknownHeight, radius, latitude:lat};
-      const day = solarMap({...base, date:solarDate, mode:'day', n:130});
+      const day = solarMap({...solarInput, date:solarDate, mode:'day', n:200});
       const hours = [];
-      for (let h=4; h<=20; h+=.5) { const alt = solarPosition(lat, h, solarDate).altitude; hours.push([h, alt > 0 ? solarMap({...base, date:solarDate, hour:h, mode:'hour', n:64}).sunlitShare*100 : 0]); }
+      for (let h=4; h<=20; h+=.5) { const alt = solarPosition(lat, h, solarDate, lon).altitude; hours.push([h, alt > 0 ? solarMap({...solarInput, date:solarDate, hour:h, mode:'hour', n:100}).sunlitShare*100 : 0]); }
       const year = solarDate.getFullYear();
-      const monthly = MONTHS.map((m,i) => { const d = new Date(year, i, 21, 12); return {label:m, value:solarMap({...base, date:d, mode:'day', n:44}).mean, emphasis:i===solarDate.getMonth()}; });
+      const monthly = MONTHS.map((m,i) => { const d = new Date(year, i, 21, 12); return {label:m, value:solarBtu(solarMap({...solarInput, date:d, mode:'day', n:100}).mean,'day'), emphasis:i===solarDate.getMonth()}; });
       setData({day, hours, monthly});
     }, 30);
     return () => clearTimeout(id);
-  }, [siteModel, includeTrees, unknownHeight, solarDate, lat, radius]);
-  const year = solarDate.getFullYear(), times = sunTimes(lat, solarDate);
-  const altitude = d => { const pts = []; for (let h=4; h<=20; h+=.25) pts.push([h, Math.max(0, solarPosition(lat, h, d).altitude*180/Math.PI)]); return pts; };
+  }, [solarInput, solarDate, lat, lon]);
+  const year = solarDate.getFullYear(), times = sunTimes(lat, solarDate, lon);
+  const altitude = d => { const pts = []; for (let h=4; h<=20; h+=.25) pts.push([h, Math.max(0, solarPosition(lat, h, d, lon).altitude*180/Math.PI)]); return pts; };
   const dateLabel = solarDate.toLocaleDateString(undefined, {month:'short', day:'numeric'});
   const solstice = (solarDate.getMonth() === 5 || solarDate.getMonth() === 11) && solarDate.getDate() === 21;
   const altitudeSeries = [...(solstice ? [] : [{name:`Selected (${dateLabel})`, color:C.blue, points:altitude(solarDate)}]), {name:'Jun 21 (longest day)', color:C.orange, points:altitude(new Date(year,5,21,12))}, {name:'Dec 21 (shortest day)', color:C.aqua, points:altitude(new Date(year,11,21,12))}];
-  const dayLength = m => { const t = sunTimes(lat, new Date(year, m, 21, 12)); return t ? t.sunset - t.sunrise : (Math.abs(lat) > 66 && ((lat > 0) === (m > 2 && m < 9)) ? 24 : 0); };
+  const dayLength = m => { const t = sunTimes(lat, new Date(year, m, 21, 12), lon); return t ? t.sunset - t.sunrise : (Math.abs(lat) > 66 && ((lat > 0) === (m > 2 && m < 9)) ? 24 : 0); };
   return <>
     <section className="statRow">
       <Stat label="Date" value={solarDate.toLocaleDateString(undefined, {year:'numeric', month:'long', day:'numeric'})}/>
       <Stat label="Sunrise / sunset" value={times ? `${clock(times.sunrise)} / ${clock(times.sunset)}` : '—'} note="solar time"/>
       <Stat label="Day length" value={times ? `${fmt(times.sunset-times.sunrise,1)} h` : '—'}/>
-      <Stat label="Average daily sun on the ground" value={data ? `${fmt(data.day.mean,2)} kWh/m²` : '…'} note="clear sky, with shading"/>
-      <Stat label="Noon sun height" value={`${fmt(solarPosition(lat, 12, solarDate).altitude*180/Math.PI)}°`}/>
+      <Stat label="Average daily sun on the ground" value={data ? `${fmt(solarBtu(data.day.mean,'day'))} Btu/ft²` : '…'} note={`${weather}, with shading`}/>
+      <Stat label="Noon sun height" value={`${fmt(solarPosition(lat, 12, solarDate, lon).altitude*180/Math.PI)}°`}/>
     </section>
     {!data ? <p className="calculating">Calculating sun and shade for the whole site…</p> : <div className="figureGrid">
-      <Figure title="Daily solar radiation" caption={`Clear-sky sunlight reaching the ground over ${dateLabel}, shaded by terrain, buildings and trees. Buildings shown in white.`} wide>
-        <PlanMap grid={data.day} ramp={SOLAR_RAMP} max={data.day.scale} buildings={siteModel.buildings} site={siteClosed ? sitePoints : null}
-          legend={<RampLegend ramp={SOLAR_RAMP} max={data.day.scale} unit="kWh/m² per day" digits={1}/>}/>
+      <Figure title="Daily solar radiation" caption={`Sunlight reaching the ground over ${dateLabel} (${weather}), shaded by terrain, buildings and trees. Buildings shown in white${siteClosed ? ', project site dashed in blue' : ''}.`} wide>
+        <PlanMap grid={data.day} ramp={SOLAR_RAMP} max={data.day.scale} buildings={siteModel.buildings} site={siteClosed ? sitePoints : null} siteColor="#0b57d0"
+          legend={<RampLegend ramp={SOLAR_RAMP} max={solarBtu(data.day.scale,'day')} unit="Btu/ft² per day"/>}/>
       </Figure>
       <Figure title="Ground in direct sun through the day" caption={`Share of the study area's open ground that is in direct sun, ${dateLabel}.`}>
         <LineChart series={[{name:'In sun', color:C.orange, points:data.hours}]} xMin={4} xMax={20} xTicks={[4,6,8,10,12,14,16,18,20]} xFormat={h=>`${h}:00`} yMax={100} yFormat={v=>`${fmt(v)}%`} yLabel="% in sun"
@@ -253,33 +262,45 @@ function SunReport({ model, siteModel, unknownHeight, includeTrees, solarDate, s
         <LineChart series={altitudeSeries}
           xMin={4} xMax={20} xTicks={[4,6,8,10,12,14,16,18,20]} xFormat={h=>`${h}:00`} yMax={90} yFormat={v=>`${fmt(v)}°`} yLabel="altitude" tipFormat={(x,v)=>`${clock(x)} · ${v.map(([n,y])=>`${n}: ${fmt(y)}°`).join(' · ')}`}/>
       </Figure>
-      <Figure title="Sun through the year" caption="Average daily clear-sky radiation on the study area's ground, 21st of each month. Selected month highlighted.">
-        <BarChart data={data.monthly} color="#f9c06f" emphasis="#e0702a" yLabel="kWh/m²·day" format={v=>fmt(v,1)} valueLabel={v=>`${fmt(v,2)} kWh/m²`}/>
-        <TableView head={['Month','kWh/m² per day','Day length (h)']} rows={data.monthly.map((m,i)=>[m.label, fmt(m.value,2), fmt(dayLength(i),1)])}/>
+      <Figure title="Sun through the year" caption={`Average daily radiation on the study area's ground (${weather}), 21st of each month. Selected month highlighted.`}>
+        <BarChart data={data.monthly} color="#f9c06f" emphasis="#e0702a" yLabel="Btu/ft²" format={v=>fmt(v)} valueLabel={v=>`${fmt(v)} Btu/ft²`}/>
+        <TableView head={['Month','Btu/ft² per day','Day length (h)']} rows={data.monthly.map((m,i)=>[m.label, fmt(m.value), fmt(dayLength(i),1)])}/>
       </Figure>
       <Figure title="Day length through the year" caption="Hours between sunrise and sunset, 21st of each month.">
         <BarChart data={MONTHS.map((m,i)=>({label:m, value:dayLength(i), emphasis:i===solarDate.getMonth()}))} color={C.blueLight} emphasis={C.blue} yLabel="hours" format={v=>fmt(v)} valueLabel={v=>`${fmt(v,1)} h`}/>
       </Figure>
     </div>}
-    <p className="methodFoot">Clear-sky estimate (no clouds or weather file), shaded by terrain, buildings and tree crowns. Ground only; roofs and façades are not included. For measured results run EnergyPlus + Radiance from the Analysis tab.</p>
+    <p className="methodFoot">{sky === 'epw' ? `Sunlight: ${climate.epw.station} weather file (${climate.epw.data}), ${fmt(miles(climate.epw.distance_km*1000),1)} miles from the site, averaged by hour for each month. ` : climate?.years ? `Sunlight: NASA POWER hourly satellite data, ${climate.years.join('–')} averages (${weather}), for an area of about 60 miles. ` : 'Sunlight: clear-sky formula without weather data. '}Shaded by terrain, buildings and tree crowns; deciduous and unidentified trees are bare from November to mid-April. Building heights and tree sizes are partly estimated. Ground only; roofs and façades are not included.</p>
   </>;
 }
 
+function RoutesReport({ routes, siteModel, sitePoints, siteClosed, siteMetrics, onDrawSite }) {
+  if (!routes?.walks.length && !routes?.cars.length) return <p className="calculating">No streets or paths are mapped here. Keep Roads checked and generate the site again.</p>;
+  return <div className="figureGrid">
+    <Figure title="Walking and car routes" caption="Orange is for people walking, blue is for cars. The thicker the line, the more important the route." full>
+      <RoutesDiagram routes={routes} siteModel={siteModel} site={siteClosed ? sitePoints : null}/>
+    </Figure>
+    <Figure title="Routes at the selected area" caption="How people and cars reach your site. Markers show where each route crosses the site boundary." full>
+      {siteClosed ? <RoutesDiagram routes={routes} siteModel={siteModel} points={sitePoints} area={siteMetrics.area}/> : <div><p>Select an area to see its ways in, on foot and by car.</p><button className="backButton" onClick={onDrawSite}>Draw site boundary in 3D</button></div>}
+    </Figure>
+  </div>;
+}
+
 function SummaryReport({ model, siteModel, unknownHeight, siteClosed, siteMetrics, design, elevation }) {
-  const heights = siteModel.buildings.map(b=>b.height_m).filter(h=>h!=null);
-  const bins = [[0,6],[6,12],[12,20],[20,35],[35,60],[60,Infinity]], labels = ['<6 m','6–12','12–20','20–35','35–60','60+ m'];
+  const heights = siteModel.buildings.map(b=>b.height_m).filter(h=>h!=null).map(feet);
+  const bins = [[0,20],[20,40],[40,65],[65,115],[115,200],[200,Infinity]], labels = ['<20 ft','20–40','40–65','65–115','115–200','200+ ft'];
   const unknown = siteModel.buildings.length - heights.length;
   const trees = siteModel.trees || [];
-  const treeBins = [[0,5],[5,10],[10,15],[15,20],[20,30],[30,Infinity]], treeLabels = ['<5 m','5–10','10–15','15–20','20–30','30+ m'];
+  const treeBins = [[0,15],[15,30],[30,50],[50,65],[65,100],[100,Infinity]], treeLabels = ['<15 ft','15–30','30–50','50–65','65–100','100+ ft'];
   const roads = {};
   for (const r of model.roads) { const k = ['footway','path','pedestrian','steps','cycleway','bridleway'].includes(r.type) ? 'Paths & cycleways' : ['motorway','trunk','primary','secondary'].includes(r.type) ? 'Major roads' : 'Local & service roads'; roads[k] = (roads[k]||0) + r.path.reduce((s,p,i)=>i?s+Math.hypot(p[0]-r.path[i-1][0],p[1]-r.path[i-1][1]):0,0); }
   return <>
     <section className="statRow">
-      <Stat label="Buildings" value={fmt(siteModel.buildings.length)} note={`${fmt(unknown)} with unknown height (shown at ${unknownHeight} m)`}/>
+      <Stat label="Buildings" value={fmt(siteModel.buildings.length)} note={`${fmt(unknown)} with unknown height (shown at ${ft(unknownHeight,0)} ft)`}/>
       <Stat label="Trees" value={fmt(trees.length)}/>
-      <Stat label="Roads and paths" value={`${fmt(Object.values(roads).reduce((a,b)=>a+b,0)/1000,1)} km`}/>
-      {elevation && <Stat label="Elevation" value={`${fmt(elevation.low,1)}–${fmt(elevation.high,1)} m`} note={`${fmt(elevation.relief,1)} m height difference`}/>}
-      {siteClosed && <Stat label="Project site" value={`${fmt(siteMetrics.area)} m²`} note={`${fmt(siteMetrics.perimeter)} m perimeter`}/>}
+      <Stat label="Roads and paths" value={`${fmt(miles(Object.values(roads).reduce((a,b)=>a+b,0)),1)} mi`}/>
+      {elevation && <Stat label="Elevation" value={`${ft(elevation.low)}–${ft(elevation.high)} ft`} note={`${ft(elevation.relief)} ft height difference`}/>}
+      {siteClosed && <Stat label="Project site" value={`${ft2(siteMetrics.area)} ft²`} note={`${fmt(acres(siteMetrics.area),2)} acres · ${ft(siteMetrics.perimeter,0)} ft perimeter`}/>}
       {design && <Stat label="Proposed design" value={design.value} note={design.note}/>}
     </section>
     <div className="figureGrid">
@@ -287,10 +308,10 @@ function SummaryReport({ model, siteModel, unknownHeight, siteClosed, siteMetric
         <BarChart data={bins.map(([a,b],i)=>({label:labels[i], value:heights.filter(h=>h>=a&&h<b).length}))} color={C.blue} yLabel="buildings" valueLabel={v=>`${fmt(v)} buildings`}/>
       </Figure>
       <Figure title="Tree heights" caption={trees.length ? `${fmt(trees.length)} trees from the canopy height map and OpenStreetMap.` : 'No trees in this model.'}>
-        {trees.length > 0 && <BarChart data={treeBins.map(([a,b],i)=>({label:treeLabels[i], value:trees.filter(t=>t.height_m>=a&&t.height_m<b).length}))} color="#008a17" yLabel="trees" valueLabel={v=>`${fmt(v)} trees`}/>}
+        {trees.length > 0 && <BarChart data={treeBins.map(([a,b],i)=>({label:treeLabels[i], value:trees.filter(t=>feet(t.height_m)>=a&&feet(t.height_m)<b).length}))} color="#008a17" yLabel="trees" valueLabel={v=>`${fmt(v)} trees`}/>}
       </Figure>
       <Figure title="Street network" caption="Length of mapped roads and paths in the study area.">
-        <BarChart data={Object.entries(roads).map(([k,v])=>({label:k, value:v/1000}))} color={C.aqua} yLabel="km" format={v=>fmt(v,1)} valueLabel={v=>`${fmt(v,2)} km`}/>
+        <BarChart data={Object.entries(roads).map(([k,v])=>({label:k, value:miles(v)}))} color={C.aqua} yLabel="miles" format={v=>fmt(v,1)} valueLabel={v=>`${fmt(v,2)} mi`}/>
       </Figure>
     </div>
     <p className="methodFoot">© OpenStreetMap contributors (ODbL). Terrain: AWS Terrain Tiles (USGS 3DEP, SRTM and others). Trees: Meta / WRI Canopy Height Map and OSM.</p>

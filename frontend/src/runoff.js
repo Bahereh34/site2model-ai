@@ -7,7 +7,7 @@ const CN_LAWN = {A:39, B:61, C:74, D:80};  // open space, good condition
 const CN_TREES = {A:32, B:58, C:72, D:79}; // woods-grass combination, good condition
 
 const ROAD_WIDTHS = {motorway:14, trunk:12, primary:12, secondary:10, tertiary:8, residential:7, unclassified:7, living_street:6, service:5, pedestrian:4, cycleway:2.5, footway:2, steps:2, path:1.5, track:3};
-const UNPAVED = new Set(['unpaved','grass','dirt','earth','ground','gravel','fine_gravel','sand','mud','woodchips','grass_paver']);
+export const UNPAVED = new Set(['unpaved','grass','dirt','earth','ground','gravel','fine_gravel','sand','mud','woodchips','grass_paver']);
 
 const BUILDING=1, ROAD=2, TREE=4, CLEARED=8;
 
@@ -23,7 +23,9 @@ export function pointInPolygon([x,y], polygon) {
 function roadWidth(road) {
   if (UNPAVED.has(road.surface)) return 0;
   const type=road.type.replace(/_link$/,''), lanes=Number(road.lanes);
-  if (!(type in ROAD_WIDTHS)) return 0; // corridors, elevators, construction ...
+  if (!(type in ROAD_WIDTHS) || road.tunnel) return 0; // corridors, elevators, construction ...
+  // Same widths as the 3D view: curb to curb plus attached sidewalks.
+  if (road.width_m) return road.width_m+Object.values(road.sidewalks||{}).reduce((sum,s)=>sum+(s.status==='attached'?s.width_m:0),0);
   return lanes>0 && lanes<=12 && ROAD_WIDTHS[type]>=5 ? lanes*3.3 : ROAD_WIDTHS[type];
 }
 

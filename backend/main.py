@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 import os
 import random
@@ -66,9 +67,8 @@ OSM_CACHE_DIR = Path(os.getenv("OSM_CACHE_DIR", str(WRITABLE_ROOT / ".osm_cache"
 # Keep successful OSM responses available for offline demos for 30 days.
 OSM_CACHE_SECONDS = int(os.getenv("OSM_CACHE_SECONDS", "2592000"))
 TOPO_URL = os.getenv("TOPO_URL", "https://api.opentopodata.org/v1/srtm90m")
-# Spacing of representative trees in OSM tree rows/woodland, and a viewer-friendly cap.
+# Spacing of representative trees in OSM tree rows/woodland.
 TREE_SPACING_M = 9.0
-MAX_TREES = 8000
 # Meta/WRI Canopy Height Map v2 (about 1 m pixels), public cloud-optimized GeoTIFFs.
 CANOPY_URL = os.getenv("CANOPY_URL", "https://dataforgood-fb-data.s3.amazonaws.com/forests/v2/global/dinov3_global_chm_v2_ml3/chm/{quadkey}.tif")
 MIN_TREE_HEIGHT_M = 3.0
@@ -79,18 +79,40 @@ ATLAS14_URL = os.getenv("ATLAS14_URL", "https://hdsc.nws.noaa.gov/cgi-bin/new/fe
 SOIL_URL = os.getenv("SOIL_URL", "https://sdmdataaccess.sc.egov.usda.gov/Tabular/post.rest")
 IMPERVIOUS_URL = os.getenv("IMPERVIOUS_URL", "https://www.mrlc.gov/geoserver/mrlc_display/wms")
 IMPERVIOUS_LAYER = os.getenv("IMPERVIOUS_LAYER", "NLCD_2021_Impervious_L48")
+# US DOT National Transportation Atlas Database (NTAD): public ArcGIS services, no key.
+NTAD_URL = os.getenv("NTAD_URL", "https://services.arcgis.com/xOi1kZaI0eWDREZv/ArcGIS/rest/services").rstrip("/")
 ARCHITECTURE_MODEL = "HuggingFaceTB/SmolVLM-500M-Instruct"
 ARCHITECTURE_MODEL_LOCK = Lock()
 
 
 class GenerateRequest(BaseModel):
     address: str = Field(default="University of Maryland, College Park", min_length=2, max_length=250)
+    # A pin on the map. When both are given they are used instead of the address.
+    lat: float | None = Field(default=None, ge=-80, le=84)
+    lon: float | None = Field(default=None, ge=-180, lt=180)
     radius_m: int = Field(default=500, ge=100, le=1000)
     buildings: bool = True
     roads: bool = True
     terrain: bool = True
     trees: bool = True
     topography: bool = True
+
+
+class TransportRequest(BaseModel):
+    """The site center and radius of a generated model."""
+    lat: float = Field(ge=-80, le=84)
+    lon: float = Field(ge=-180, lt=180)
+    radius_m: int = Field(default=500, ge=100, le=1000)
+
+
+class WatershedRequest(TransportRequest):
+    """A generated model and the outlines of buildings that water has to flow around."""
+    outlines: list[list[tuple[float, float]]] = Field(default=[], max_length=5000)
+
+
+class SiteTopographyRequest(TransportRequest):
+    """A site boundary drawn on a generated model, as [east, north] in local meters."""
+    polygon: list[tuple[float, float]] = Field(min_length=3, max_length=500)
 
 
 class SimulationRequest(BaseModel):
@@ -116,8 +138,6 @@ class FocusAnalysisRequest(BaseModel):
     width_m: float = Field(default=100, ge=10, le=1000)
     depth_m: float = Field(default=100, ge=10, le=1000)
     polygon: list[list[float]] = Field(default_factory=list, max_length=100)
-    grid_size: int = Field(default=18, ge=8, le=50)
-    solar_hour: int = Field(default=12, ge=6, le=18)
 
 
 class WeatherDownloadRequest(BaseModel):
@@ -164,6 +184,20 @@ def geocode(address: str) -> tuple[float, float, str]:
         return float(lat), float(lon), features[0].get("properties", {}).get("formatted", address)
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"Geocoding service error: {exc}") from exc
+
+
+def pin_label(lat: float, lon: float) -> str:
+    """Nearest address for a pin, or its coordinates when no geocoder is available."""
+    fallback = f"Pinned location ({lat:.5f}, {lon:.5f})"
+    if not GEOAPIFY_API_KEY:
+        return fallback
+    try:
+        with httpx.Client(timeout=8, headers={"User-Agent": USER_AGENT}) as client:
+            response = client.get("https://api.geoapify.com/v1/geocode/reverse", params={"lat": lat, "lon": lon, "limit": 1, "apiKey": GEOAPIFY_API_KEY})
+            response.raise_for_status()
+            return f"Near {response.json()['features'][0]['properties']['formatted']}"
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+        return fallback
 
 
 def query_osm(lat: float, lon: float, radius: int, buildings: bool, roads: bool) -> list[dict[str, Any]]:
@@ -228,10 +262,12 @@ def query_osm(lat: float, lon: float, radius: int, buildings: bool, roads: bool)
                 continue
             try:
                 cached = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(cached, list) and cached:
+                # The cache holds other sites too; accept only geometry from around here.
+                first = cached[0]["geometry"][0] if isinstance(cached, list) and cached else None
+                if first and abs(first["lat"] - lat) < 0.02 and abs(first["lon"] - lon) < 0.02:
                     print("Warning: using a smaller cached demo area after Overpass failures: " + "; ".join(failures))
                     return cached
-            except (OSError, ValueError):
+            except (OSError, ValueError, KeyError, IndexError, TypeError):
                 continue
     # The standard OSM map API is a useful small-area fallback when every
     # Overpass mirror is overloaded. It returns XML nodes/ways for a bbox;
@@ -396,6 +432,69 @@ def height_for(tags: dict) -> tuple[float | None, str]:
     return None, "unknown"
 
 
+def length_m(value: Any) -> float | None:
+    """OSM lengths: bare numbers are meters; also accept explicit metric/feet units."""
+    import re
+    text = str(value or "").strip().lower()
+    imperial = re.fullmatch(r"(\d+(?:\.\d+)?)\s*'\s*(?:(\d+(?:\.\d+)?)\s*\")?", text)
+    if imperial:
+        result = float(imperial[1]) * .3048 + float(imperial[2] or 0) * .0254
+    else:
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(m|meters?|metres?|ft|feet|foot|in|inches|cm)?", text)
+        if not match:
+            return None
+        result = float(match[1]) * {"ft": .3048, "feet": .3048, "foot": .3048, "in": .0254, "inches": .0254, "cm": .01}.get(match[2], 1)
+    return result if math.isfinite(result) and result > 0 else None
+
+
+ROAD_WIDTHS = {"motorway": 14, "trunk": 12, "primary": 12, "secondary": 10,
+               "tertiary": 8, "residential": 7, "unclassified": 7, "living_street": 6,
+               "service": 5, "pedestrian": 4, "cycleway": 2.5, "footway": 2,
+               "steps": 2, "path": 1.5, "track": 3, "bridleway": 2}
+
+
+def road_dimensions(tags: dict) -> dict:
+    road_type = str(tags.get("highway", "")).removesuffix("_link")
+    width, source = None, "estimated_road_type"
+    for key in ("width:carriageway", "width", "est_width"):
+        width = length_m(tags.get(key))
+        if width is not None:
+            source = "osm_" + key
+            break
+    if width is None:
+        lane_widths = [length_m(v) for v in str(tags.get("width:lanes", "")).split("|")]
+        if lane_widths and all(v is not None for v in lane_widths):
+            width, source = sum(lane_widths), "osm_width:lanes"
+        else:
+            try:
+                lanes = float(tags.get("lanes", 0))
+            except (ValueError, TypeError):
+                lanes = 0
+            width = ROAD_WIDTHS.get(road_type, 0)
+            if width >= 5 and 0 < lanes <= 20:
+                width, source = lanes * 3.3, "estimated_from_lanes"
+    sidewalks = {}
+    for side in ("left", "right"):
+        value = tags.get(f"sidewalk:{side}", tags.get("sidewalk:both", tags.get("sidewalk", "unknown")))
+        present = value in {"yes", "both", side}
+        sw = length_m(tags.get(f"sidewalk:{side}:width")) or length_m(tags.get("sidewalk:both:width")) or length_m(tags.get("sidewalk:width"))
+        verge = length_m(tags.get(f"sidewalk:{side}:verge:width")) or length_m(tags.get("sidewalk:both:verge:width")) or 0
+        sidewalks[side] = {"status": "attached" if present else "separate" if value == "separate" else "absent" if value in {"no", "none", "left", "right"} else "unknown",
+                           "width_m": sw or 1.8, "width_source": "osm_width" if sw else "estimated", "verge_m": verge}
+    return {"width_m": width, "width_source": source, "sidewalks": sidewalks}
+
+
+def road_access(tags: dict) -> dict:
+    """Who may use a way: one-way direction for cars (1 along the line, -1 against it), and limits on cars and walkers."""
+    oneway = {"yes": 1, "true": 1, "1": 1, "-1": -1, "reverse": -1}.get(str(tags.get("oneway", "")).lower(), 0)
+    if "oneway" not in tags and (tags.get("junction") == "roundabout" or tags.get("highway") == "motorway"):
+        oneway = 1
+    def rule(*keys: str) -> str:
+        value = next((tags[k] for k in keys if tags.get(k)), "yes")
+        return "closed" if value == "no" else "limited" if value in {"private", "permit", "delivery", "emergency", "official", "service"} else "open"
+    return {"oneway": oneway, "cars": rule("motorcar", "motor_vehicle", "vehicle", "access"), "walkers": rule("foot", "access")}
+
+
 def parse_osm(elements: list[dict], transformer: Transformer, origin_x: float, origin_y: float) -> tuple[list[dict], list[dict]]:
     buildings, roads = [], []
     for el in elements:
@@ -422,7 +521,7 @@ def parse_osm(elements: list[dict], transformer: Transformer, origin_x: float, o
                 "material": str(tags.get("building:material", "")).strip().lower() or None,
             })
         if "highway" in tags:
-            roads.append({"id": el.get("id"), "type": tags["highway"], "name": tags.get("name", ""), "surface": tags.get("surface", "unknown"), "smoothness": tags.get("smoothness", "unknown"), "lit": tags.get("lit", "unknown"), "lanes": tags.get("lanes"), "sidewalk": tags.get("sidewalk", "unknown"), "path": points})
+            roads.append({"id": el.get("id"), "type": tags["highway"], "name": tags.get("name", ""), "surface": tags.get("surface", "unknown"), "smoothness": tags.get("smoothness", "unknown"), "lit": tags.get("lit", "unknown"), "lanes": tags.get("lanes"), "sidewalk": tags.get("sidewalk", "unknown"), "footway": tags.get("footway"), **road_access(tags), "bridge": tags.get("bridge", "no") != "no", "tunnel": tags.get("tunnel", "no") not in {"no", "building_passage"}, "area": tags.get("area") == "yes", "layer": tags.get("layer"), **road_dimensions(tags), "path": points})
     return buildings, roads
 
 
@@ -562,6 +661,274 @@ def fetch_canopy(lat: float, lon: float, radius: int) -> tuple[Any, float, float
     return heights, left, top, pixel
 
 
+# Height maps made from the newest USGS scan with lidar_heights.py; used before the online archive.
+LIDAR_DIR = Path(__file__).resolve().parent / "lidar"
+LIDAR_CATALOG_URL = "https://planetarycomputer.microsoft.com/api/stac/v1/search"
+LIDAR_TOKEN_URL = "https://planetarycomputer.microsoft.com/api/sas/v1/token/{collection}"
+
+
+def fetch_lidar(lat: float, lon: float, radius: int, epsg: int) -> dict[str, Any] | None:
+    """Measured elevations (m) of the surface and the ground from USGS airborne lidar, or None where there is no scan.
+
+    Returns {surface, ground, plants, left, top, pixel, year} in the site's projection. `plants`
+    is vegetation height above ground and is None for the online archive, which does not separate it.
+    """
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+        from rasterio.errors import RasterioError
+        from rasterio.vrt import WarpedVRT
+        from rasterio.warp import transform_bounds
+        from rasterio.transform import from_origin
+    except ImportError:
+        return None
+    crs = f"EPSG:{epsg}"
+    x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(lon, lat)
+    half = radius + 200  # whole buildings, also where they cross the edge of the study area
+
+    def read(path: str, pixel: float, bands: list[int]) -> Any:
+        """The site square, with NaN where this file has no data."""
+        size = math.ceil(2 * half / pixel)
+        with rasterio.open(path) as source:
+            with WarpedVRT(source, crs=crs, transform=from_origin(x - half, y + half, pixel, pixel), width=size, height=size, resampling=Resampling.nearest) as view:
+                return view.read(bands, masked=True).astype("float32").filled(np.nan)
+
+    local = []
+    for path in LIDAR_DIR.glob("*.tif"):
+        try:
+            with rasterio.open(path) as source:
+                bounds = transform_bounds(crs, source.crs, x - radius, y - radius, x + radius, y + radius)
+                box = source.bounds
+                if box.left <= bounds[0] and box.bottom <= bounds[1] and box.right >= bounds[2] and box.top >= bounds[3]:
+                    local.append((source.tags()["last_day"], str(path)))
+        except (RasterioError, KeyError) as exc:
+            print(f"Warning: skipped {path.name}: {type(exc).__name__}")
+    if local:
+        day, path = max(local)
+        surface, ground, plants = read(path, 1.0, [1, 2, 3])
+        return {"surface": surface, "ground": ground, "plants": np.nan_to_num(plants), "left": x - half, "top": y + half, "pixel": 1.0, "year": int(day[:4])}
+
+    key = hashlib.sha256(f"lidar-2|{lat:.6f}|{lon:.6f}|{radius}".encode("utf-8")).hexdigest()
+    cache_path = OSM_CACHE_DIR / "lidar" / f"{key}.npz"
+    try:
+        with np.load(cache_path) as saved:
+            return {"surface": saved["surface"], "ground": saved["ground"], "plants": None, "left": float(saved["left"]), "top": float(saved["top"]), "pixel": 2.0, "year": int(saved["year"])}
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        pass
+    try:
+        dlat, dlon = half / 111_320, half / (111_320 * math.cos(math.radians(lat)))
+        with httpx.Client(timeout=httpx.Timeout(20.0, connect=6.0), headers={"User-Agent": USER_AGENT}) as client:
+            response = client.post(LIDAR_CATALOG_URL, json={"collections": ["3dep-lidar-dsm", "3dep-lidar-dtm"], "bbox": [lon - dlon, lat - dlat, lon + dlon, lat + dlat], "limit": 100})
+            response.raise_for_status()
+            scans = [(f["collection"], int((f["properties"].get("end_datetime") or f["properties"]["datetime"])[:4]), f["assets"]["data"]["href"].split("?")[0]) for f in response.json()["features"]]
+            if not scans:
+                return None
+            tokens = {}
+            for collection in {scan[0] for scan in scans}:
+                token = client.get(LIDAR_TOKEN_URL.format(collection=collection))
+                token.raise_for_status()
+                tokens[collection] = token.json()["token"]
+        year = max(scan[1] for scan in scans)  # one scan only, so the year shown is true for every height
+        layers: dict[str, Any] = {}
+        with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_HTTP_CONNECTTIMEOUT=8, GDAL_HTTP_TIMEOUT=25, GDAL_HTTP_MAX_RETRY=1):
+            for collection, scan_year, href in scans:
+                if scan_year == year:
+                    part = read(f"{href}?{tokens[collection]}", 2.0, [1])[0]
+                    layers[collection] = np.where(np.isnan(layers[collection]), part, layers[collection]) if collection in layers else part
+        surface, ground = layers["3dep-lidar-dsm"], layers["3dep-lidar-dtm"]
+    except (httpx.HTTPError, RasterioError, ValueError, KeyError, TypeError) as exc:
+        print(f"Warning: lidar heights unavailable: {type(exc).__name__}")
+        return None
+    if np.isnan(surface).mean() > 0.5:
+        return None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache_path, surface=surface, ground=ground, left=x - half, top=y + half, year=year)
+    except OSError:
+        pass
+    return {"surface": surface, "ground": ground, "plants": None, "left": x - half, "top": y + half, "pixel": 2.0, "year": year}
+
+
+def measure_buildings(buildings: list[dict], lidar: dict[str, Any], origin_x: float, origin_y: float) -> int:
+    """Replace building heights with the typical measured roof height. Returns how many changed.
+
+    Heights count from the ground just outside each footprint, because scans often mistake
+    large flat roofs for ground. A footprint is skipped when the scan shows no roof there:
+    open ground (built after the scan) or a rough surface (trees that stood there before).
+    """
+    import numpy as np
+    from rasterio.features import rasterize
+    from rasterio.transform import from_origin
+
+    surface, ground, pixel = lidar["surface"], lidar["ground"], lidar["pixel"]
+    old = time.gmtime().tm_year - lidar["year"] > 5
+    rings = [[(px + origin_x, py + origin_y) for px, py in b["outline"]] for b in buildings]
+    shape = lambda ring: {"type": "Polygon", "coordinates": [[*ring, ring[0]]]}
+    if not rings:
+        return 0
+    built = rasterize([shape(ring) for ring in rings], out_shape=surface.shape, transform=from_origin(lidar["left"], lidar["top"], pixel, pixel), all_touched=True).astype(bool)
+
+    def grow(mask: Any, steps: int) -> Any:
+        for _ in range(steps):
+            wide = np.pad(mask, 1)
+            mask = wide[1:-1, 1:-1] | wide[:-2, 1:-1] | wide[2:, 1:-1] | wide[1:-1, :-2] | wide[1:-1, 2:]
+        return mask
+
+    margin, measured = math.ceil(10 / pixel) + 1, 0
+    for building, ring in zip(buildings, rings):
+        xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+        col0, row0 = math.floor((min(xs) - lidar["left"]) / pixel) - margin, math.floor((lidar["top"] - max(ys)) / pixel) - margin
+        col1, row1 = math.ceil((max(xs) - lidar["left"]) / pixel) + margin, math.ceil((lidar["top"] - min(ys)) / pixel) + margin
+        if col0 < 0 or row0 < 0 or col1 > surface.shape[1] or row1 > surface.shape[0]:
+            continue  # partly outside the scanned square
+        window = (slice(row0, row1), slice(col0, col1))
+        inside = rasterize([shape(ring)], out_shape=(row1 - row0, col1 - col0), transform=from_origin(lidar["left"] + col0 * pixel, lidar["top"] - row0 * pixel, pixel, pixel)).astype(bool)
+        around = ground[window][grow(inside, math.ceil(8 / pixel)) & ~built[window]]
+        around = around[~np.isnan(around)]
+        if len(around) < 5:
+            continue
+        above = surface[window] - np.median(around)
+        core = inside & ~grow(~inside, 1)  # leave out edge cells, which mix roof and ground
+        cells = core if core.sum() >= 6 else inside
+        if lidar["plants"] is not None and (lidar["plants"][window][cells] > 2).mean() > 0.5:
+            continue  # a small building under a tree
+        values = above[cells]
+        values = values[~np.isnan(values)]
+        roof = values[values > 2]
+        if len(values) < 3 or len(roof) < 0.6 * len(values):
+            continue
+        steps = np.concatenate([np.abs(np.diff(above, axis=0))[cells[1:] & cells[:-1]], np.abs(np.diff(above, axis=1))[cells[:, 1:] & cells[:, :-1]]])
+        if len(steps) and np.nanmedian(steps) > 1:
+            continue
+        height, known = float(np.median(roof)), building["height_m"]
+        if old and known and building["height_source"] == "osm_height" and not 0.5 < height / known < 2:
+            continue  # probably rebuilt since the scan
+        building.update(height_m=round(height, 1), height_top_m=round(float(np.percentile(roof, 98)), 1), height_source=f"usgs_lidar_{lidar['year']}")
+        measured += 1
+    return measured
+
+
+def _outline_from_cells(ring: list, tolerance: float) -> list[list[float]]:
+    """Straightens the stair-stepped edge of a region of grid cells (Douglas-Peucker)."""
+    points = [tuple(p) for p in ring[:-1]]
+    far = max(range(len(points)), key=lambda i: math.dist(points[0], points[i]))
+
+    def reduce(line: list) -> list:
+        (ax, ay), (bx, by) = line[0], line[-1]
+        length = math.hypot(bx - ax, by - ay) or 1e-9
+        gaps = [abs((bx - ax) * (ay - y) - (ax - x) * (by - ay)) / length for x, y in line[1:-1]]
+        if not gaps or max(gaps) <= tolerance:
+            return [line[0], line[-1]]
+        k = gaps.index(max(gaps)) + 1
+        return reduce(line[:k + 1])[:-1] + reduce(line[k:])
+
+    half = reduce(points[:far + 1])[:-1] + reduce(points[far:] + points[:1])[:-1]
+    return [[round(x, 2), round(y, 2)] for x, y in half]
+
+
+def roof_levels(buildings: list[dict], lidar: dict[str, Any], origin_x: float, origin_y: float) -> int:
+    """Adds `parts` to buildings whose measured roof has clearly separate levels.
+
+    Each part is {outline, holes, base_m, top_m} above the ground at the building. The first
+    part keeps the mapped footprint. Large open structures such as stadiums get only the parts
+    that really stand above the ground, never a solid block. Returns how many were changed.
+    """
+    import numpy as np
+    from rasterio.features import rasterize, shapes, sieve
+    from rasterio.transform import from_origin
+
+    if lidar["plants"] is None:
+        return 0  # the coarser archive does not separate trees from roofs
+    surface, ground, pixel, changed = lidar["surface"], lidar["ground"], lidar["pixel"], 0
+    for building in buildings:
+        measured = building["height_source"].startswith("usgs_lidar")
+        ring = [(x + origin_x, y + origin_y) for x, y in building["outline"]]
+        xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+        col0, row0 = math.floor((min(xs) - lidar["left"]) / pixel) - 9, math.floor((lidar["top"] - max(ys)) / pixel) - 9
+        col1, row1 = math.ceil((max(xs) - lidar["left"]) / pixel) + 9, math.ceil((lidar["top"] - min(ys)) / pixel) + 9
+        if col0 < 0 or row0 < 0 or col1 > surface.shape[1] or row1 > surface.shape[0]:
+            continue
+        window, shape = (slice(row0, row1), slice(col0, col1)), (row1 - row0, col1 - col0)
+        place = from_origin(lidar["left"] + col0 * pixel - origin_x, lidar["top"] - row0 * pixel - origin_y, pixel, pixel)
+        inside = rasterize([{"type": "Polygon", "coordinates": [[*building["outline"], building["outline"][0]]]}], out_shape=shape, transform=place).astype(bool)
+        if inside.sum() * pixel**2 < 100:
+            continue
+        around = ground[window][~inside]
+        above = surface[window] - np.nanmedian(around)
+        above = np.where(np.isfinite(above), above, 0)
+        # A 3x3 median removes antennas and railings but keeps walls sharp.
+        padded = np.pad(above, 1, mode="edge")
+        above = np.median(np.stack([padded[1 + i:shape[0] + 1 + i, 1 + j:shape[1] + 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)]), axis=0)
+        values = above[inside]
+        open_structure = not measured and inside.sum() * pixel**2 > 2000 and (values > 3).mean() < 0.6 and (values > 3).sum() * pixel**2 > 500
+        if not measured and not open_structure:
+            continue
+
+        @lru_cache(maxsize=None)
+        def region(level: float) -> Any:
+            mask = (inside & (above >= level)).astype("uint8")
+            return sieve(mask, max(4, round(25 / pixel**2)), connectivity=4).astype(bool) & inside
+
+        def solid(mask: Any) -> Any:
+            """The mask without strips up to 4 cells wide, which come from outlines that do not match the scan exactly."""
+            for _ in range(2):
+                edge = np.pad(mask, 1)
+                mask = mask & edge[:-2, 1:-1] & edge[2:, 1:-1] & edge[1:-1, :-2] & edge[1:-1, 2:]
+            return mask
+
+        levels: list[float] = []
+        if open_structure:
+            levels = [3.0 + 5 * k for k in range(8) if region(3.0 + 5 * k).sum() * pixel**2 >= 100]
+        else:
+            found = []
+            for level in np.arange(max(2.5, np.percentile(values, 2)), np.percentile(values, 99.5), 1.0):
+                mask = region(level)
+                if mask.sum() * pixel**2 < 30 or solid(inside & ~mask).sum() * pixel**2 < 20:
+                    continue
+                # The height change across the edge, over 2 cells: walls jump, pitched roofs do not.
+                jumps = [np.abs(above[2:] - above[:-2])[(mask[2:] != mask[:-2]) & inside[2:] & inside[:-2]], np.abs(above[:, 2:] - above[:, :-2])[(mask[:, 2:] != mask[:, :-2]) & inside[:, 2:] & inside[:, :-2]]]
+                jump = float(np.median(np.concatenate(jumps))) if sum(map(len, jumps)) else 0
+                if jump >= 2.5:
+                    found.append((jump, float(level)))
+            for _, level in sorted(found, reverse=True):
+                chosen = sorted([*levels, level])
+                bands = [inside & (above >= low) & (above < high) for low, high in zip([-99, *chosen], [*chosen, 999])]
+                # Every level needs a roof area of its own; a tower only has to be large enough to see.
+                if len(levels) < 4 and all(b - a >= 2.5 for a, b in zip(chosen, chosen[1:])) and all(solid(band).sum() * pixel**2 >= 20 for band in bands[:-1]):
+                    levels = chosen
+        if not levels:
+            continue
+        parts, base = [], 0.0
+        if not open_structure:
+            base = float(np.median(above[solid(inside & ~region(levels[0]))]))
+            if base < 2:  # an open court or terrace at ground level
+                base = 0.0
+            else:
+                parts.append({"outline": building["outline"], "holes": [], "base_m": 0, "top_m": round(base, 1)})
+        for k, level in enumerate(levels):
+            mask = region(level)
+            only = mask & ~region(levels[k + 1]) if k + 1 < len(levels) else mask
+            if not only.any():
+                continue
+            top = float(np.median(above[solid(only) if solid(only).any() else only]))
+            if top <= base + 0.5:
+                continue
+            for geometry, value in shapes(mask.astype("uint8"), mask=mask, connectivity=4, transform=place):
+                rings = [_outline_from_cells(r, 1.2 * pixel) for r in geometry["coordinates"]]
+                if value and len(rings[0]) >= 3:
+                    parts.append({"outline": rings[0], "holes": [r for r in rings[1:] if len(r) >= 3], "base_m": round(base, 1), "top_m": round(top, 1)})
+            base = top
+        if len(parts) < 2 and not (parts and levels and parts[0]["outline"] is not building["outline"]):
+            continue
+        building["parts"] = parts
+        if open_structure:
+            roof = values[values > 3]
+            building.update(height_m=round(float(np.median(roof)), 1), height_top_m=round(float(np.percentile(roof, 98)), 1), height_source=f"usgs_lidar_{lidar['year']}", open_structure=True)
+        changed += 1
+    return changed
+
+
 def detect_tree_tops(heights: Any, pixel_m: float) -> list[tuple[float, float, float]]:
     """Find tree tops as (row, col, height) local maxima of a canopy height grid."""
     import numpy as np
@@ -602,24 +969,56 @@ def canopy_trees(canopy: tuple[Any, float, float, float], transformer: Transform
     to_geo = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
     lons, lats = to_geo.transform([left + col * pixel for _, col, _ in tops], [top - row * pixel for row, _, _ in tops])
     xs, ys = transformer.transform(lons, lats)
+    return _trees_outside_buildings([(x - origin_x, y - origin_y, height) for x, y, (_, _, height) in zip(xs, ys, tops)], radius, buildings)
+
+
+def lidar_trees(lidar: dict[str, Any], origin_x: float, origin_y: float, radius: int, buildings: list[dict]) -> list[tuple[float, float, float, float]]:
+    """Trees measured by lidar as local (east, north, height, crown diameter)."""
+    plants, pixel = lidar["plants"], lidar["pixel"]
+    rows, cols = plants.shape
+    trees = []
+    for row, col, height in detect_tree_tops(plants, pixel):
+        if height > 60:
+            continue  # a mast or crane, not a tree
+        # Walk out in 8 directions until the crown drops away or a neighbor begins.
+        reach = []
+        for k in range(8):
+            de, dn, last, distance = math.cos(k * math.pi / 4), math.sin(k * math.pi / 4), height, 0.0
+            while distance < 12:
+                r, c = int(row + dn * (distance + 1) / pixel), int(col + de * (distance + 1) / pixel)
+                if not (0 <= r < rows and 0 <= c < cols):
+                    break
+                here = float(plants[r, c])
+                if here < 0.4 * height or here > last + 1.5:
+                    break
+                last, distance = here, distance + 1
+            reach.append(distance + 0.5)
+        if sum(reach) / 8 < 1:
+            continue  # a lamp post or pole: nothing around the top
+        crown = min(2 * sum(reach) / 8, height * 1.2)
+        trees.append((lidar["left"] + col * pixel - origin_x, lidar["top"] - row * pixel - origin_y, height, crown))
+    return _trees_outside_buildings(trees, radius, buildings)
+
+
+def _trees_outside_buildings(trees: list[tuple], radius: int, buildings: list[dict]) -> list[tuple]:
     boxes = []
     for building in buildings:
         outline = building["outline"]
         bx, by = [p[0] for p in outline], [p[1] for p in outline]
         boxes.append((min(bx), max(bx), min(by), max(by), outline))
     found = []
-    for x, y, (_, _, height) in zip(xs, ys, tops):
-        east, north = x - origin_x, y - origin_y
+    for tree in trees:
+        east, north = tree[:2]
         if math.hypot(east, north) > radius:
             continue
         if any(x0 <= east <= x1 and y0 <= north <= y1 and _point_in_polygon(east, north, outline) for x0, x1, y0, y1, outline in boxes):
             continue
-        found.append((east, north, height))
+        found.append(tree)
     return found
 
 
-def parse_trees(elements: list[dict], transformer: Transformer, origin_x: float, origin_y: float, radius: int, detected: list[tuple[float, float, float]] | None = None) -> list[dict]:
-    """OSM-mapped trees plus trees detected in the canopy height map.
+def parse_trees(elements: list[dict], transformer: Transformer, origin_x: float, origin_y: float, radius: int, detected: list[tuple] | None = None, detected_source: str = "canopy_map") -> list[dict]:
+    """OSM-mapped trees plus trees detected in a canopy height map or lidar scan.
 
     Without canopy data (detected is None), OSM tree rows and woodland are
     filled with representative trees instead.
@@ -660,20 +1059,21 @@ def parse_trees(elements: list[dict], transformer: Transformer, origin_x: float,
         for tree in mapped:
             x, y = tree["position"]
             by_cell.setdefault((math.floor(x / 5), math.floor(y / 5)), []).append(tree)
-        for index, (x, y, height) in enumerate(detected):
+        for index, (x, y, height, *crown) in enumerate(detected):
+            width = round(crown[0] if crown else max(3, height * 0.6), 2)
             cx, cy = math.floor(x / 5), math.floor(y / 5)
             near = [tree for i in (-1, 0, 1) for j in (-1, 0, 1) for tree in by_cell.get((cx + i, cy + j), []) if math.dist(tree["position"], (x, y)) < 5]
             if near:
                 # The same tree in both sources: keep OSM's position, use the detected height.
                 tree = min(near, key=lambda item: math.dist(item["position"], (x, y)))
                 if tree["height_source"] == "assumed":
-                    tree.update(height_m=round(height, 2), height_source="canopy_map", crown_diameter_m=round(max(3, height * 0.6), 2))
+                    tree.update(height_m=round(height, 2), height_source=detected_source, crown_diameter_m=width)
                 continue
             filled.append({
                 "id": f"canopy-{index}", "position": [round(x, 2), round(y, 2)],
-                "height_m": round(height, 2), "height_source": "canopy_map",
-                "crown_diameter_m": round(max(3, height * 0.6), 2),
-                "leaf_type": None, "species": None, "source": "canopy_map",
+                "height_m": round(height, 2), "height_source": detected_source,
+                "crown_diameter_m": width,
+                "leaf_type": None, "species": None, "source": detected_source,
             })
 
     def fill(el: dict, index: int, x: float, y: float, source: str, rng: random.Random) -> None:
@@ -705,7 +1105,7 @@ def parse_trees(elements: list[dict], transformer: Transformer, origin_x: float,
             min_y, max_y = max(-radius, min(p[1] for p in polygon)), min(radius, max(p[1] for p in polygon))
             if min_x >= max_x or min_y >= max_y:
                 continue
-            step = max(TREE_SPACING_M, math.sqrt((max_x - min_x) * (max_y - min_y) / 8000))
+            step = TREE_SPACING_M
             for row in range(math.ceil((max_y - min_y) / step)):
                 for col in range(math.ceil((max_x - min_x) / step)):
                     x = min_x + (col + rng.uniform(0.15, 0.85)) * step
@@ -714,11 +1114,8 @@ def parse_trees(elements: list[dict], transformer: Transformer, origin_x: float,
                         fill(el, index, x, y, "estimated_woodland", rng)
                         index += 1
 
-    # Mapped trees take priority; thin the others evenly to the cap.
-    room = max(0, MAX_TREES - len(mapped))
-    if len(filled) > room:
-        filled = random.Random(0).sample(filled, room)
-    return mapped[:MAX_TREES] + filled
+    # Retain every mapped/detected tree. Display simplification must not discard data.
+    return mapped + filled
 
 
 def _terrain_tile(client: httpx.Client, zoom: int, x: int, y: int) -> Any:
@@ -935,6 +1332,143 @@ def site_hydrology(lat: float, lon: float, radius: int, epsg: int, origin_x: flo
         return dict(zip(jobs, pool.map(load, jobs)))
 
 
+def lidar_terrain(lidar: dict[str, Any], radius: int, origin_x: float, origin_y: float) -> dict | None:
+    """The displayed ground, about 4-8 m cells, from the lidar ground surface."""
+    import numpy as np
+
+    n = min(251, round(2 * radius / 4) + 1)
+    step, pixel = 2 * radius / (n - 1), lidar["pixel"]
+    offsets = np.linspace(-radius, radius, n)
+    east, north = np.meshgrid(offsets, offsets)
+    z = _bilinear(_smooth(lidar["ground"], max(1.5, step / 2.5) / pixel), (origin_x + east - lidar["left"]) / pixel - 0.5, (lidar["top"] - origin_y - north) / pixel - 0.5)
+    if np.isnan(z).mean() > 0.02:
+        return None
+    for _ in range(20):
+        if not np.isnan(z).any():
+            break
+        z = np.where(np.isnan(z), _smooth(z, 3), z)
+    if np.isnan(z).any():
+        return None
+    low = float(z.min())
+    return {
+        "status": "usgs_lidar", "n": n, "radius_m": radius, "year": lidar["year"],
+        "resolution_note": f"Bare ground measured by the {lidar['year']} USGS lidar scan, shown on a {step:.0f} m grid; ground under buildings is interpolated; not a land survey",
+        "elevations_m": [round(v, 2) for v in (z - low).ravel().tolist()], "datum_min_m": round(low, 2),
+    }
+
+
+def drainage_directions(z: Any) -> str:
+    """Where water goes from each cell of an elevation grid (row 0 = south).
+
+    Dips are filled to their spill point first, so water always continues downhill to the
+    edge (priority-flood, then steepest of 8 neighbours). One character per cell: 0-7 for
+    east, northeast, north ... southeast; 8 leaves the grid; 9 has no data.
+    """
+    import heapq
+    import numpy as np
+
+    rows, cols = z.shape
+    wide = np.full((rows + 2, cols + 2), np.nan)
+    wide[1:-1, 1:-1] = z
+    width = cols + 2
+    missing = np.isnan(wide).ravel()
+    level, steps = wide.ravel().tolist(), [1, width + 1, width, width - 1, -1, -width - 1, -width, -width + 1]
+    done = missing.tolist()
+    edge = [i for i in np.nonzero(~missing)[0].tolist() if any(missing[i + s] for s in steps)]
+    heap = [(level[i], i) for i in edge]
+    for i in edge:
+        done[i] = True
+    heapq.heapify(heap)
+    while heap:
+        height, i = heapq.heappop(heap)
+        for s in steps:
+            j = i + s
+            if not done[j]:
+                done[j] = True
+                if level[j] <= height:
+                    level[j] = height + 1e-5
+                heapq.heappush(heap, (level[j], j))
+    filled = np.array(level).reshape(wide.shape)
+    best, direction = np.zeros((rows, cols)), np.full((rows, cols), 8)
+    for k, (dc, dr) in enumerate([(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]):
+        slope = (filled[1:-1, 1:-1] - filled[1 + dr:rows + 1 + dr, 1 + dc:cols + 1 + dc]) / math.hypot(dc, dr)
+        better = np.nan_to_num(slope, nan=-1) > best
+        best, direction = np.where(better, slope, best), np.where(better, k, direction)
+    direction[np.isnan(z)] = 9
+    return "".join(map(str, direction.ravel().tolist()))
+
+
+WBD_URL = "https://hydro.nationalmap.gov/arcgis/rest/services/wbd/MapServer/6/query"
+PG_WATERSHED_URL = "https://gis.princegeorgescountymd.gov/arcgis/rest/services/DHCD/Environmental_Layers/MapServer/20/query"
+
+
+def official_watersheds(lat: float, lon: float, radius: int, epsg: int, origin_x: float, origin_y: float) -> dict:
+    """Published watersheds: the USGS 12-digit unit, and Prince George's County subwatersheds where they exist."""
+    path = OSM_CACHE_DIR / "watershed" / f"official-{lat:.6f}_{lon:.6f}_{radius}.json"
+    try:
+        if time.time() - path.stat().st_mtime < OSM_CACHE_SECONDS:
+            return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    dlat, dlon = radius / 111_320, radius / (111_320 * math.cos(math.radians(lat)))
+    county = 38.5 < lat < 39.15 and -77.1 < lon < -76.65
+
+    def ask(url: str, params: dict) -> list[dict] | None:
+        try:
+            with httpx.Client(timeout=httpx.Timeout(12.0, connect=5.0), headers={"User-Agent": USER_AGENT}) as client:
+                response = client.get(url, params={"f": "json", "where": "1=1", "inSR": 4326, **params})
+                response.raise_for_status()
+                return response.json()["features"]
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            print(f"Warning: watershed boundaries unavailable: {type(exc).__name__}")
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        unit_job = pool.submit(ask, WBD_URL, {"geometry": f"{lon},{lat}", "geometryType": "esriGeometryPoint", "outFields": "huc12,name", "returnGeometry": "false"})
+        county_job = pool.submit(ask, PG_WATERSHED_URL, {"geometry": f"{lon - dlon},{lat - dlat},{lon + dlon},{lat + dlat}", "geometryType": "esriGeometryEnvelope", "outFields": "SUBWSHED,MDE8NAME", "outSR": epsg, "maxAllowableOffset": 1}) if county else None
+        units, areas = unit_job.result(), county_job.result() if county_job else []
+    result = {
+        "huc12": {"name": units[0]["attributes"]["name"], "code": units[0]["attributes"]["huc12"]} if units else None,
+        "county": [{"name": f["attributes"].get("SUBWSHED") or "", "basin": f["attributes"].get("MDE8NAME") or "", "rings": [[[round(x - origin_x, 1), round(y - origin_y, 1)] for x, y in ring] for ring in f["geometry"]["rings"]]} for f in areas or []],
+    }
+    if units is not None and areas is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(result), encoding="utf-8")
+        except OSError:
+            pass
+    return result
+
+
+@app.post("/api/watershed")
+def watershed(req: WatershedRequest):
+    """Drainage directions over the study area and up to 200 m around it, from measured ground."""
+    epsg, _, origin_x, origin_y = local_projection(req.lat, req.lon)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        official_job = pool.submit(official_watersheds, req.lat, req.lon, req.radius_m, epsg, origin_x, origin_y)
+        lidar = fetch_lidar(req.lat, req.lon, req.radius_m, epsg)
+        official = official_job.result()
+    if not lidar:
+        raise HTTPException(503, "Watersheds need measured ground, and no USGS lidar scan is available for this site.")
+    import numpy as np
+    from rasterio.features import rasterize
+    from rasterio.transform import from_origin
+
+    half, pixel = req.radius_m + 200, lidar["pixel"]
+    n = round(2 * half / max(3.0, half / 300))
+    step = 2 * half / n
+    centers = -half + step * (np.arange(n) + 0.5)
+    east, north = np.meshgrid(centers, centers)
+    ground = lidar["ground"]
+    z = _bilinear(_smooth(ground, step / 2 / pixel), (origin_x + east - lidar["left"]) / pixel - 0.5, (lidar["top"] - origin_y - north) / pixel - 0.5)
+    outlines = [ring for ring in req.outlines if len(ring) >= 3 and all(math.isfinite(v) for p in ring for v in p)]
+    if outlines:
+        # Buildings stand in the way of water on the ground. The mask is flipped to put south first.
+        blocked = rasterize([{"type": "Polygon", "coordinates": [[*ring, ring[0]]]} for ring in outlines], out_shape=(n, n), transform=from_origin(-half, half, step, step))[::-1].astype(bool)
+        z = np.where(blocked, z + 10, z)
+    return {"status": "available", "year": lidar["year"], "n": n, "step_m": step, "half_m": half, "directions": drainage_directions(z), "official": official}
+
+
 def terrain_grid(lat: float, lon: float, radius: int, transformer: Transformer, origin_x: float, origin_y: float) -> dict:
     detailed = detailed_terrain(lat, lon, radius, transformer, origin_x, origin_y)
     if detailed:
@@ -962,6 +1496,114 @@ def terrain_grid(lat: float, lon: float, radius: int, transformer: Transformer, 
         return {"status": "srtm90m", "resolution_note": "9×9 sampling grid from approximately 90 m SRTM DEM; not survey-grade", "n": n, "radius_m": radius, "elevations_m": [round(float(z) - low, 2) for z in elevations], "datum_min_m": low}
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return {"status": "flat_fallback", "resolution_note": "Elevation unavailable; displayed plane is NOT real topography", "n": n, "radius_m": radius, "elevations_m": [0.0] * n * n, "datum_min_m": None}
+
+
+def _smooth(values: Any, sigma: float) -> Any:
+    """Gaussian smoothing (sigma in cells) that ignores NaN; cells with little data nearby stay NaN."""
+    import numpy as np
+
+    reach = max(1, math.ceil(3 * sigma))
+    kernel = np.exp(-0.5 * (np.arange(-reach, reach + 1) / sigma) ** 2)
+    kernel /= kernel.sum()
+
+    def blur(grid: Any) -> Any:
+        for axis in (0, 1):
+            pad = [(reach, reach) if a == axis else (0, 0) for a in (0, 1)]
+            padded = np.pad(grid, pad, mode="edge")
+            size = grid.shape[axis]
+            total = np.zeros_like(grid)
+            for k, weight in enumerate(kernel):
+                total += weight * (padded[k:k + size] if axis == 0 else padded[:, k:k + size])
+            grid = total
+        return grid
+
+    known = np.isfinite(values)
+    if known.all():
+        return blur(values.astype("float64"))
+    weight = blur(known.astype("float64"))
+    total = blur(np.where(known, values, 0.0))
+    return np.where(weight > 0.3, total / np.maximum(weight, 1e-9), np.nan)
+
+
+def _bilinear(grid: Any, col: Any, row: Any) -> Any:
+    """Grid values at fractional columns and rows; positions outside use the nearest edge."""
+    import numpy as np
+
+    rows, cols = grid.shape
+    col, row = np.clip(col, 0, cols - 1), np.clip(row, 0, rows - 1)
+    c, r = np.minimum(col.astype(int), cols - 2), np.minimum(row.astype(int), rows - 2)
+    a, b = col - c, row - r
+    return (1 - b) * ((1 - a) * grid[r, c] + a * grid[r, c + 1]) + b * ((1 - a) * grid[r + 1, c] + a * grid[r + 1, c + 1])
+
+
+def site_topography(polygon: list[tuple[float, float]], radius: int, lidar: dict[str, Any] | None, terrain: dict | None, origin_x: float, origin_y: float) -> dict | None:
+    """Bare-ground elevations (m) around a site, fine enough for 1 ft contours.
+
+    Uses the lidar ground surface. Without lidar the ~10 m terrain grid is interpolated, which
+    draws smooth 1 ft lines but adds no real detail, so the result is marked as estimated.
+    Row 0 of the result is the southern edge. Returns None without usable elevations.
+    """
+    import numpy as np
+
+    margin = 15.0
+    xs, ys = [p[0] for p in polygon], [p[1] for p in polygon]
+    west, east = max(-radius, min(xs) - margin), min(radius, max(xs) + margin)
+    south, north = max(-radius, min(ys) - margin), min(radius, max(ys) + margin)
+    if east - west < 2 or north - south < 2:
+        return None
+
+    def axes(finest: float) -> tuple[float, Any, Any]:
+        step = max(finest, max(east - west, north - south) / 400)
+        e, n = west + step * np.arange(int((east - west) / step) + 1), south + step * np.arange(int((north - south) / step) + 1)
+        return step, *np.meshgrid(e, n)
+
+    z = None
+    if lidar:
+        pixel = lidar["pixel"]
+        step, e, n = axes(pixel)
+        # Lidar cells are measured at their centers; row 0 is the northern edge.
+        col, row = (origin_x + e - lidar["left"]) / pixel - 0.5, (lidar["top"] - origin_y - n) / pixel - 0.5
+        c0, r0 = max(0, int(col.min()) - 12), max(0, int(row.min()) - 12)
+        window = lidar["ground"][r0:int(row.max()) + 14, c0:int(col.max()) + 14].astype("float64")
+        # Removes scanner noise and rounding, which would make 1 ft lines ragged on flat ground.
+        z = _bilinear(_smooth(window, max(2.0, step) / pixel), col - c0, row - r0)
+        if np.isnan(z).mean() > 0.2:
+            z = None
+        else:
+            method, measured, spacing = "usgs_lidar", True, pixel
+            note = f"Measured bare ground from the {lidar['year']} USGS lidar scan ({3 if pixel == 1 else 7} ft grid, lightly smoothed). Ground under buildings is interpolated. Not a land survey."
+    if z is None:
+        if not terrain or terrain["status"] != "terrain_tiles":
+            return None
+        size, source_step = terrain["n"], 2 * terrain["radius_m"] / (terrain["n"] - 1)
+        step, e, n = axes(2.0)
+        grid = np.array(terrain["elevations_m"], dtype="float64").reshape(size, size) + terrain["datum_min_m"]
+        z = _smooth(_bilinear(grid, (e + terrain["radius_m"]) / source_step, (n + terrain["radius_m"]) / source_step), 4.0 / step)
+        method, measured, spacing = "interpolated_terrain", False, source_step
+        note = "ESTIMATED: no lidar scan is available here, so 1 ft lines are interpolated from a grid of about 33 ft. They show the general slope only; do not design from them."
+    rows, cols = z.shape
+    return {
+        "status": "available", "method": method, "measured": measured, "year": lidar["year"] if measured else None,
+        "source_spacing_m": round(spacing, 2), "note": note, "vertical_reference": "NAVD88 (USGS)" if measured else "source dataset mean sea level",
+        "nx": cols, "ny": rows, "step_m": step, "min_east": west, "min_north": south,
+        "elevations_m": [round(v, 3) if math.isfinite(v) else None for v in z.ravel().tolist()],
+    }
+
+
+@app.post("/api/site-topography")
+def site_topography_endpoint(req: SiteTopographyRequest):
+    """Fine ground elevations inside a drawn site boundary."""
+    if any(not math.isfinite(v) or abs(v) > req.radius_m * 1.01 for point in req.polygon for v in point):
+        raise HTTPException(422, "The site boundary must be inside the study area.")
+    epsg, projection, origin_x, origin_y = local_projection(req.lat, req.lon)
+    lidar = fetch_lidar(req.lat, req.lon, req.radius_m, epsg)
+    result = site_topography(req.polygon, req.radius_m, lidar, None, origin_x, origin_y) if lidar else None
+    if result is None:
+        terrain = detailed_terrain(req.lat, req.lon, req.radius_m, projection, origin_x, origin_y)
+        result = site_topography(req.polygon, req.radius_m, None, terrain, origin_x, origin_y)
+    if result is None:
+        raise HTTPException(503, "No detailed elevation data is available for this site right now.")
+    return result
 
 
 def current_wind(lat: float, lon: float) -> dict[str, Any]:
@@ -1008,35 +1650,6 @@ def _focused_bounds(req: FocusAnalysisRequest) -> tuple[float, float, float, flo
     return min(p[0] for p in points), max(p[0] for p in points), min(p[1] for p in points), max(p[1] for p in points), buildings
 
 
-def _focused_solar(lat: float, hour: int, east: float, north: float, buildings: list[dict[str, Any]]) -> float:
-    # Clear-sky horizontal irradiance estimate, with footprint-aware shadow attenuation.
-    day = time.gmtime().tm_yday
-    declination = math.radians(23.44 * math.sin(2 * math.pi * (day - 81) / 365))
-    latitude = math.radians(lat)
-    hour_angle = math.radians((hour - 12) * 15)
-    altitude = math.asin(math.sin(latitude) * math.sin(declination) + math.cos(latitude) * math.cos(declination) * math.cos(hour_angle))
-    if altitude <= 0:
-        return 0.0
-    direct = 1000 * math.sin(altitude) * (0.72 + 0.08 * math.sin(altitude))
-    shadow = 1.0
-    sun_azimuth = math.atan2(math.sin(hour_angle), math.cos(hour_angle) * math.sin(latitude) - math.tan(declination) * math.cos(latitude)) + math.pi
-    downwind_x, downwind_y = math.sin(sun_azimuth), math.cos(sun_azimuth)
-    shadow_length = 45 / max(math.tan(altitude), 0.25)
-    for building in buildings:
-        outline = building.get("outline") or []
-        if not outline:
-            continue
-        cx = sum(point[0] for point in outline) / len(outline)
-        cy = sum(point[1] for point in outline) / len(outline)
-        relative_x, relative_y = east - cx, north - cy
-        along = relative_x * downwind_x + relative_y * downwind_y
-        cross = abs(relative_x * downwind_y - relative_y * downwind_x)
-        height = float(building.get("height_m") or 10)
-        if 0 < along < height / max(math.tan(altitude), 0.2) + 8 and cross < max(6, height * 0.35):
-            shadow = min(shadow, 0.35)
-    return round(max(0, direct * shadow), 1)
-
-
 def _point_in_polygon(x: float, y: float, polygon: list[list[float]]) -> bool:
     inside = False
     for index, point in enumerate(polygon):
@@ -1053,17 +1666,9 @@ def analyze_focused(req: FocusAnalysisRequest):
         raise HTTPException(422, "A drawn area needs at least three points")
     location = req.model.get("location") or {}
     min_x, max_x, min_y, max_y, target = _focused_bounds(req)
-    size = req.grid_size
-    cells = []
-    for row in range(size):
-        for col in range(size):
-            east = min_x + (col + 0.5) * (max_x - min_x) / size
-            north = min_y + (row + 0.5) * (max_y - min_y) / size
-            if not req.polygon or _point_in_polygon(east, north, req.polygon):
-                cells.append({"east_m": round(east, 2), "north_m": round(north, 2), "solar_w_m2": _focused_solar(float(location.get("lat", 0)), req.solar_hour, east, north, target)})
     wind = current_wind(float(location.get("lat", 0)), float(location.get("lon", 0)))
     cfd = {"status": "screening", "method": "wind-vector screening from live 10 m weather; not CFD", "message": "Install and configure OpenFOAM or another CFD solver for pressure, turbulence, and recirculation results."}
-    return {"status": "completed", "scope": req.scope, "polygon": req.polygon, "selected_building_ids": [b.get("id") for b in target] if req.scope == "buildings" else [], "bounds_m": {"min_east": round(min_x, 2), "max_east": round(max_x, 2), "min_north": round(min_y, 2), "max_north": round(max_y, 2)}, "grid_size": size, "solar": {"method": "clear-sky solar geometry plus footprint shadow attenuation; use Radiance for validated ray tracing", "hour": req.solar_hour, "units": "W/m²", "cells": cells}, "wind": wind, "cfd": cfd}
+    return {"status": "completed", "scope": req.scope, "polygon": req.polygon, "selected_building_ids": [b.get("id") for b in target] if req.scope == "buildings" else [], "bounds_m": {"min_east": round(min_x, 2), "max_east": round(max_x, 2), "min_north": round(min_y, 2), "max_north": round(max_y, 2)}, "wind": wind, "cfd": cfd}
 
 
 @app.get("/health")
@@ -1098,41 +1703,56 @@ def _weather_directory() -> Path:
     return (configured if configured.is_absolute() else WRITABLE_ROOT / configured).resolve()
 
 
-def _catalog_field(row: dict[str, str], names: tuple[str, ...]) -> str:
-    normalized = {str(key).strip().lower().replace(" ", "_"): value for key, value in row.items() if key}
-    for name in names:
-        if normalized.get(name):
-            return normalized[name].strip()
-    return ""
+def _parse_station_catalog(text: str) -> list[list[Any]]:
+    """[lat, lon, url] for every EPW in a climate.onebuilding.org KML catalog."""
+    stations = []
+    for mark in text.split("<Placemark>")[1:]:
+        url = re.search(r"https?://[^\s<\]]+\.zip", mark)
+        point = re.search(r"<coordinates>\s*(-?[\d.]+),(-?[\d.]+)", mark)
+        if url and point:
+            stations.append([float(point[2]), float(point[1]), url[0]])
+    return stations
+
+
+def _epw_stations(client: httpx.Client) -> list[list[Any]]:
+    path = OSM_CACHE_DIR / "weather" / "stations.json"
+    try:
+        if time.time() - path.stat().st_mtime < OSM_CACHE_SECONDS:
+            return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    catalog = os.getenv("EPW_CATALOG_URL", "")
+    if not catalog.endswith(".kml"):  # older .env files name a CSV catalog that no longer exists
+        catalog = "https://climate.onebuilding.org/sources/Region4_USA_TMYx_EPW_Processing_locations.kml"
+    response = client.get(catalog)
+    response.raise_for_status()
+    stations = _parse_station_catalog(response.text)
+    if stations:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(stations), encoding="utf-8")
+        except OSError:
+            pass
+    return stations
 
 
 def _download_epw_nearest(latitude: float, longitude: float, label: str) -> dict[str, Any]:
-    catalog_url = os.getenv("EPW_CATALOG_URL", "https://raw.githubusercontent.com/ladybug-tools/epwmap/gh-pages/data/epw_weather_data.csv")
     try:
         with httpx.Client(timeout=30, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
-            response = client.get(catalog_url)
-            response.raise_for_status()
-            rows = csv.DictReader(io.StringIO(response.text))
-            stations = []
-            for row in rows:
-                try:
-                    lat = float(_catalog_field(row, ("latitude", "lat")))
-                    lon = float(_catalog_field(row, ("longitude", "lon", "lng")))
-                    url = _catalog_field(row, ("url", "weather_url", "epw_url", "zip_url", "file_url"))
-                    if not url:
-                        continue
-                    distance = math.hypot((lat - latitude) * 111.2, (lon - longitude) * 111.2 * math.cos(math.radians(latitude)))
-                    stations.append((distance, lat, lon, url, row))
-                except (TypeError, ValueError):
-                    continue
+            stations = [(math.hypot((lat - latitude) * 111.2, (lon - longitude) * 111.2 * math.cos(math.radians(latitude))), lat, lon, url) for lat, lon, url in _epw_stations(client)]
             if not stations:
-                raise ValueError("EPW catalog contained no usable station coordinates")
-            distance, station_lat, station_lon, weather_url, station = min(stations, key=lambda item: item[0])
+                raise ValueError("the station catalog was empty")
+            nearest = min(stations)[0]
+            if nearest > 300:
+                raise ValueError("no station within 185 miles; the catalog covers the United States")
+            # A station offers several periods; take the most recent one.
+            period = lambda url: max(re.findall(r"\.(\d{4}-\d{4})\.zip$", url), default="").split("-")[-1]
+            distance, station_lat, station_lon, weather_url = max((item for item in stations if item[0] <= nearest + 0.5), key=lambda item: period(item[3]))
             weather_response = client.get(weather_url)
             weather_response.raise_for_status()
         payload = weather_response.content
-        station_name = _catalog_field(station, ("city", "station", "name", "location")) or label
-        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", station_name).strip("_")[:80] or "site_weather"
+        station_name = Path(weather_url).stem or label
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", station_name).strip("_")[:80] or "site_weather"
         weather_dir = _weather_directory()
         weather_dir.mkdir(parents=True, exist_ok=True)
         if weather_url.lower().split("?")[0].endswith(".epw"):
@@ -1145,9 +1765,9 @@ def _download_epw_nearest(latitude: float, longitude: float, label: str) -> dict
                     raise ValueError("Downloaded weather archive did not contain an EPW file")
                 epw_name = safe_name + ".epw"
                 (weather_dir / epw_name).write_bytes(archive.read(names[0]))
-        return {"status": "downloaded", "filename": epw_name, "station": station_name, "station_latitude": station_lat, "station_longitude": station_lon, "distance_km": round(distance, 1), "source": "Ladybug Tools EPWMap catalog", "source_url": weather_url}
+        return {"status": "downloaded", "filename": epw_name, "station": station_name, "station_latitude": station_lat, "station_longitude": station_lon, "distance_km": round(distance, 1), "source": "climate.onebuilding.org", "source_url": weather_url}
     except (httpx.HTTPError, OSError, ValueError, zipfile.BadZipFile, KeyError) as exc:
-        return {"status": "manual_required", "message": f"Automatic EPW catalog download is unavailable: {str(exc)[:180]}", "epwmap_url": "https://www.ladybug.tools/epwmap/", "latitude": latitude, "longitude": longitude, "source": "Ladybug Tools EPWMap"}
+        return {"status": "manual_required", "message": f"Automatic EPW download is unavailable: {str(exc)[:180]}", "epwmap_url": "https://www.ladybug.tools/epwmap/", "latitude": latitude, "longitude": longitude, "source": "Ladybug Tools EPWMap"}
 
 
 def _idf_for_model(model: dict[str, Any], weather: Path, output: Path) -> Path:
@@ -1260,7 +1880,7 @@ def engines():
 
 @app.post("/api/weather/download")
 def download_weather(req: WeatherDownloadRequest):
-    """Download the nearest EPW station listed by the Ladybug EPWMap catalog."""
+    """Download the nearest EPW station listed by climate.onebuilding.org."""
     return _download_epw_nearest(req.latitude, req.longitude, req.label)
 
 
@@ -1317,16 +1937,653 @@ def simulate(req: SimulationRequest):
         return result
 
 
-@app.post("/api/generate")
-def generate(req: GenerateRequest):
-    start = time.monotonic()
-    lat, lon, label = geocode(req.address)
-    # Local UTM projection in meters; College Park is NAD83/UTM 18N.
+def local_projection(lat: float, lon: float) -> tuple[int, Transformer, float, float]:
+    """Local UTM projection in meters, and the site center in it."""
     zone = int((lon + 180) // 6) + 1
     epsg = (32600 if lat >= 0 else 32700) + zone
     projection = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-    origin_x, origin_y = projection.transform(lon, lat)
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    return epsg, projection, *projection.transform(lon, lat)
+
+
+# Layer name -> (NTAD service, attribute filter, requested fields).
+TRANSPORT_LAYERS = {
+    "stops": ("NTAD_National_Transit_Map_Stops", "1=1", "stop_id,stop_name,stop_type_text,location_type,feed_id,download_date"),
+    "routes": ("NTAD_National_Transit_Map_Routes", "1=1", "feed_id,route_id,route_short_name,route_long_name,route_type_text,route_color,download_date"),
+    "traffic": ("HPMS_National_Current", "AADT>0", "DATA_YEAR,ROUTE_ID,RouteName,F_SYSTEM,AADT,THROUGH_LANES,SPEED_LIMIT"),
+    "rail": ("NTAD_North_American_Rail_Network_Lines", "1=1", "RROWNER1,SUBDIV,PASSNGR,TRACKS"),
+}
+TRANSPORT_PAGE = 2000  # The services' own maximum per request.
+TRANSPORT_MAX_PAGES = 5
+HPMS_CLASSES = {1: "Interstate", 2: "Freeway or expressway", 3: "Principal arterial", 4: "Minor arterial",
+                5: "Major collector", 6: "Minor collector", 7: "Local road"}
+
+
+def clip_to_circle(points: list[tuple[float, float]], radius: float) -> list[list[list[float]]]:
+    """Parts of a line inside a circle around the origin."""
+    paths: list[list[list[float]]] = []
+    current: list[list[float]] = []
+    for (ax, ay), (bx, by) in zip(points, points[1:]):
+        dx, dy = bx - ax, by - ay
+        a, b, c = dx * dx + dy * dy, ax * dx + ay * dy, ax * ax + ay * ay - radius * radius
+        if a == 0:
+            continue
+        disc = b * b - a * c
+        t0 = max(0.0, (-b - math.sqrt(disc)) / a) if disc > 0 else 1.0
+        t1 = min(1.0, (-b + math.sqrt(disc)) / a) if disc > 0 else 0.0
+        if t0 >= t1:
+            current = []
+            continue
+        start, end = ([round(ax + dx * t, 2), round(ay + dy * t, 2)] for t in (t0, t1))
+        if not current or t0 > 0:
+            current = [start]
+            paths.append(current)
+        current.append(end)
+        if t1 < 1:
+            current = []
+    return paths
+
+
+def _query_ntad(name: str, lat: float, lon: float, radius: int) -> tuple[list[dict[str, Any]], bool]:
+    """GeoJSON features within the radius, and whether some were left out."""
+    service, where, fields = TRANSPORT_LAYERS[name]
+    features: list[dict[str, Any]] = []
+    with httpx.Client(timeout=httpx.Timeout(40.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+        for page in range(TRANSPORT_MAX_PAGES):
+            response = client.get(f"{NTAD_URL}/{service}/FeatureServer/0/query", params={
+                "f": "geojson", "where": where, "outFields": fields, "outSR": 4326, "orderByFields": "OBJECTID",
+                "geometry": f"{lon},{lat}", "geometryType": "esriGeometryPoint", "inSR": 4326,
+                "spatialRel": "esriSpatialRelIntersects", "distance": radius, "units": "esriSRUnit_Meter",
+                "resultOffset": page * TRANSPORT_PAGE, "resultRecordCount": TRANSPORT_PAGE,
+            })
+            response.raise_for_status()
+            data = response.json()
+            # ArcGIS reports failures inside an HTTP 200 response.
+            if not isinstance(data, dict) or "error" in data or not isinstance(data.get("features"), list):
+                raise ValueError(f"unexpected {service} response: {str(data)[:160]}")
+            features += data["features"]
+            more = data.get("exceededTransferLimit") or (data.get("properties") or {}).get("exceededTransferLimit")
+            if not more:
+                return features, False
+    return features, True
+
+
+def parse_transport(name: str, features: list[dict[str, Any]], transformer: Transformer, origin_x: float, origin_y: float, radius: float) -> list[dict[str, Any]]:
+    """NTAD features in local [east, north] meters, clipped to the study radius."""
+    def local(points: list[list[float]]) -> list[tuple[float, float]]:
+        return [(x - origin_x, y - origin_y) for x, y in (transformer.transform(p[0], p[1]) for p in points)]
+
+    def text(value: Any) -> str:
+        return str(value if value is not None else "").strip().strip('"').strip()
+
+    items: list[dict[str, Any]] = []
+    routes: dict[tuple[str, str], dict[str, Any]] = {}
+    for feature in features:
+        tags, geometry = feature.get("properties") or {}, feature.get("geometry") or {}
+        coordinates = geometry.get("coordinates")
+        if not coordinates:
+            continue
+        if name == "stops":
+            # 0/blank = stop or platform, 1 = station; the rest are entrances and internal nodes.
+            if geometry["type"] != "Point" or text(tags.get("location_type")) not in {"", "0", "1"}:
+                continue
+            east, north = local([coordinates])[0]
+            if math.hypot(east, north) <= radius:
+                items.append({"id": f"{text(tags.get('feed_id'))}:{text(tags.get('stop_id'))}", "name": text(tags.get("stop_name")) or "Unnamed stop",
+                              "mode": text(tags.get("stop_type_text")) or "Transit", "position": [round(east, 2), round(north, 2)], "data_date": text(tags.get("download_date"))})
+            continue
+        lines = coordinates if geometry["type"] == "MultiLineString" else [coordinates]
+        paths = [path for line in lines for path in clip_to_circle(local(line), radius)]
+        if not paths:
+            continue
+        if name == "routes":
+            # One route has many shapes (directions, variants); keep each distinct path once.
+            key = (text(tags.get("feed_id")), text(tags.get("route_id")))
+            color = text(tags.get("route_color")).lstrip("#")
+            route = routes.setdefault(key, {
+                "id": ":".join(key), "name": " ".join(filter(None, [text(tags.get("route_short_name")), text(tags.get("route_long_name"))])) or key[1],
+                "mode": text(tags.get("route_type_text")) or "Transit", "color": f"#{color.lower()}" if re.fullmatch(r"[0-9a-fA-F]{6}", color) else None,
+                "data_date": text(tags.get("download_date")), "paths": []})
+            route["paths"] += [path for path in paths if path not in route["paths"] and path[::-1] not in route["paths"]]
+        elif name == "traffic":
+            items.append({"id": text(tags.get("ROUTE_ID")), "name": text(tags.get("RouteName")), "road_class": HPMS_CLASSES.get(tags.get("F_SYSTEM"), "Road"),
+                          "vehicles_per_day": int(tags["AADT"]), "through_lanes": tags.get("THROUGH_LANES"), "speed_limit_mph": tags.get("SPEED_LIMIT") or None, "year": tags.get("DATA_YEAR"), "paths": paths})
+        else:
+            items.append({"owner": text(tags.get("RROWNER1")), "subdivision": text(tags.get("SUBDIV")), "passenger": bool(text(tags.get("PASSNGR"))), "tracks": tags.get("TRACKS"), "paths": paths})
+    return items or list(routes.values())
+
+
+def transport_layer(name: str, lat: float, lon: float, radius: int, transformer: Transformer, origin_x: float, origin_y: float) -> dict[str, Any]:
+    source = f"US DOT NTAD: {TRANSPORT_LAYERS[name][0]}"
+    key = hashlib.sha256(f"{name}|{TRANSPORT_LAYERS[name]}|{lat:.6f}|{lon:.6f}|{radius}".encode("utf-8")).hexdigest()
+    path = OSM_CACHE_DIR / "transport" / f"{name}-{key}.json"
+    cached = None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - path.stat().st_mtime < OSM_CACHE_SECONDS:
+            return cached
+    except (OSError, ValueError):
+        pass
+    try:
+        features, truncated = _query_ntad(name, lat, lon, radius)
+        items = parse_transport(name, features, transformer, origin_x, origin_y, radius)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as exc:
+        print(f"Warning: transportation layer {name} unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        # Older data for exactly this site is better than none.
+        return {**cached, "status": "stale"} if isinstance(cached, dict) else {"status": "unavailable", "items": [], "truncated": False, "source": source}
+    result = {"status": "available", "items": items, "truncated": truncated, "source": source}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+@app.post("/api/transport")
+def transport(req: TransportRequest):
+    """Public US transportation GIS data around a generated site."""
+    epsg, projection, origin_x, origin_y = local_projection(req.lat, req.lon)
+    with ThreadPoolExecutor(max_workers=len(TRANSPORT_LAYERS)) as pool:
+        layers = pool.map(lambda name: transport_layer(name, req.lat, req.lon, req.radius_m, projection, origin_x, origin_y), TRANSPORT_LAYERS)
+        return {"projected_crs": f"EPSG:{epsg}", "layers": dict(zip(TRANSPORT_LAYERS, layers))}
+
+
+RAIL_MODES = {"light_rail", "subway", "tram", "rail", "monorail", "funicular"}
+ACCESS_LINE_COLORS = {"red": "#bf0d3e", "blue": "#009cde", "green": "#00b140", "orange": "#ed8b00", "silver": "#919d9d", "yellow": "#ffd100", "purple": "#75308b"}
+
+
+def opening_date(value: Any) -> str | None:
+    """OSM opening_date as YYYY or YYYY-MM; mappers write 2027, 12/2027 or 2027-12-01."""
+    text = str(value or "").strip()
+    if match := re.fullmatch(r"(\d{4})(?:-(0[1-9]|1[0-2])(?:-\d{2})?)?", text):
+        return "-".join(filter(None, match.groups()))
+    if match := re.fullmatch(r"(0?[1-9]|1[0-2])/(\d{4})", text):
+        return f"{match[2]}-{int(match[1]):02d}"
+    return None
+
+
+def _access_elements_from_map_xml(content: bytes) -> list[dict[str, Any]]:
+    """The nodes, ways and route relations of an OSM map file in Overpass form."""
+    root = ET.fromstring(content)
+    tags_of = lambda item: {tag.get("k"): tag.get("v", "") for tag in item.findall("tag")}
+    points = {node.get("id"): {"lat": float(node.get("lat")), "lon": float(node.get("lon"))} for node in root.findall("node")}
+    elements: list[dict[str, Any]] = []
+    for node in root.findall("node"):
+        if tags := tags_of(node):
+            elements.append({"type": "node", "id": int(node.get("id")), "tags": tags, **points[node.get("id")]})
+    for way in root.findall("way"):
+        tags = tags_of(way)
+        if any(key in tags for key in ("railway", "construction:railway", "public_transport", "amenity", "barrier", "landuse", "leisure", "natural", "man_made")):
+            geometry = [points[nd.get("ref")] for nd in way.findall("nd") if nd.get("ref") in points]
+            elements.append({"type": "way", "id": int(way.get("id")), "tags": tags, "geometry": geometry})
+    for relation in root.findall("relation"):
+        tags = tags_of(relation)
+        if "route" in tags:
+            elements.append({"type": "relation", "id": int(relation.get("id")), "tags": tags, "members": [{"type": m.get("type"), "ref": int(m.get("ref"))} for m in relation.findall("member")]})
+    return elements
+
+
+def _query_access(lat: float, lon: float, radius: int) -> list[dict[str, Any]]:
+    around = f"(around:{radius},{lat},{lon})"
+    return _query_osm_features(lat, lon, radius, (
+        f"[out:json][timeout:12];("
+        f'way{around}["railway"];way{around}["construction:railway"];node{around}["railway"~"^(station|halt|tram_stop|subway_entrance)$"];'
+        f'node{around}["construction:railway"];nwr{around}["public_transport"="station"];nwr{around}["amenity"="bus_station"];'
+        f'node{around}["highway"="bus_stop"];node{around}["kerb"~"^(lowered|flush)$"];node{around}["entrance"]["wheelchair"];);'
+        "out tags geom;way._;rel(bw)[\"route\"];out body;"
+    ))
+
+
+def _query_osm_features(lat: float, lon: float, radius: int, query: str) -> list[dict[str, Any]]:
+    """Run an Overpass query; when Overpass is down, read the whole area from the OSM map API."""
+    with httpx.Client(timeout=httpx.Timeout(15.0, connect=6.0), headers={"User-Agent": USER_AGENT}) as client:
+        for url in list(dict.fromkeys([OVERPASS_URL, OVERPASS_BACKUP_URL]))[:2]:
+            try:
+                response = client.post(url, data={"data": query})
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data.get("elements"), list) or data.get("remark"):
+                    raise ValueError(str(data.get("remark") or "invalid response"))
+                return data["elements"]
+            except (httpx.HTTPError, ValueError, AttributeError) as exc:
+                print(f"Warning: {url}: {type(exc).__name__}")
+        # The standard map API limits the size of an area, so larger sites are read in parts.
+        parts = math.ceil(radius / 500)
+        dlat, dlon = radius / 111_320, radius / (111_320 * math.cos(math.radians(lat)))
+        found: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in range(parts):
+            for col in range(parts):
+                south, west = lat - dlat + 2 * dlat * row / parts, lon - dlon + 2 * dlon * col / parts
+                response = client.get(OSM_MAP_URL, params={"bbox": f"{west},{south},{west + 2 * dlon / parts},{south + 2 * dlat / parts}"}, timeout=40)
+                response.raise_for_status()
+                found.update({(item["type"], item["id"]): item for item in _access_elements_from_map_xml(response.content)})
+        return list(found.values())
+
+
+def parse_access(elements: list[dict[str, Any]], transformer: Transformer, origin_x: float, origin_y: float, radius: float) -> dict[str, list[dict[str, Any]]]:
+    """Rail lines, stops and step-free features in local [east, north] meters."""
+    today = time.strftime("%Y-%m")
+    route_of: dict[int, dict[str, str]] = {}
+    for element in elements:
+        if element.get("type") == "relation" and "route" in (element.get("tags") or {}):
+            for member in element.get("members") or []:
+                if member.get("type") == "way":
+                    route_of.setdefault(member["ref"], element["tags"])
+
+    def local(point: dict) -> tuple[float, float]:
+        x, y = transformer.transform(point["lon"], point["lat"])
+        return x - origin_x, y - origin_y
+
+    def future(date: str | None) -> bool:
+        return date is not None and date > today[:len(date)]
+
+    lines: dict[tuple, dict[str, Any]] = {}
+    stops: list[dict[str, Any]] = []
+    features: list[dict[str, Any]] = []
+    for element in elements:
+        tags = element.get("tags") or {}
+        points = [local(p) for p in element.get("geometry") or [] if p]
+        railway = tags.get("railway", "")
+        building = tags.get("construction:railway") or (tags.get("construction") if railway == "construction" else None)
+        mode = building or railway
+        if element.get("type") == "way" and mode in RAIL_MODES:
+            paths = clip_to_circle(points, radius) if len(points) > 1 and "service" not in tags else []
+            if not paths:
+                continue
+            route = route_of.get(element["id"], {})
+            opens = opening_date(tags.get("opening_date")) or opening_date(route.get("opening_date"))
+            name = tags.get("name") or route.get("name") or {"rail": "Railway"}.get(mode, mode.replace("_", " ").capitalize())
+            word = re.search(r"\b(red|blue|green|orange|silver|yellow|purple) line\b", name.lower())
+            color = route.get("colour", "")
+            line = {"name": name, "mode": mode, "status": "construction" if building or future(opens) else "open", "opens": opens if future(opens) else None,
+                    "underground": tags.get("tunnel", "no") != "no",
+                    "color": color.lower() if re.fullmatch(r"#[0-9a-fA-F]{6}", color) else ACCESS_LINE_COLORS[word[1]] if word else "#37474f"}
+            lines.setdefault(tuple(line.values()), {**line, "paths": []})["paths"] += paths
+            continue
+        if "lat" in element:
+            position = local(element)
+        elif points:
+            position = (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+        else:
+            continue
+        if math.hypot(*position) > radius:
+            continue
+        spot = [round(position[0], 2), round(position[1], 2)]
+        kind = None
+        if railway in {"station", "halt", "tram_stop"} or building in {"station", "halt", "tram_stop"} or (tags.get("public_transport") == "station" and tags.get("bus") != "yes" and tags.get("amenity") != "bus_station"):
+            kind = "station"
+        elif tags.get("amenity") == "bus_station" or tags.get("public_transport") == "station":
+            kind = "bus_station"
+        elif railway == "subway_entrance":
+            kind = "entrance"
+        elif tags.get("highway") == "bus_stop":
+            kind = "bus"
+        if kind:
+            name = tags.get("name", "")
+            # A station is often mapped twice, as a point and as a building.
+            if kind in {"station", "bus_station"} and any(s["kind"] == kind and (s["name"] == name or not name) and math.dist(s["position"], spot) < 150 for s in stops):
+                continue
+            opens = opening_date(tags.get("opening_date"))
+            stops.append({"id": f"{element.get('type')}-{element.get('id')}", "kind": kind, "name": name, "position": spot,
+                          "status": "construction" if building or future(opens) else "open", "opens": opens if future(opens) else None,
+                          "network": tags.get("network") or tags.get("operator"), "shelter": tags.get("shelter"), "bench": tags.get("bench"),
+                          "tactile": tags.get("tactile_paving"), "wheelchair": tags.get("wheelchair")})
+        elif tags.get("kerb") in {"lowered", "flush"}:
+            features.append({"kind": "curb_ramp", "position": spot, "tactile": tags.get("tactile_paving")})
+        elif "entrance" in tags and tags.get("wheelchair") in {"yes", "designated"}:
+            features.append({"kind": "entrance", "position": spot, "tactile": tags.get("tactile_paving")})
+    return {"lines": list(lines.values()), "stops": stops, "features": features}
+
+
+@app.post("/api/accessibility")
+def accessibility(req: TransportRequest):
+    """Transit stops, rail lines and step-free features around a generated site."""
+    _, projection, origin_x, origin_y = local_projection(req.lat, req.lon)
+    key = hashlib.sha256(f"access-1|{req.lat:.6f}|{req.lon:.6f}|{req.radius_m}".encode("utf-8")).hexdigest()
+    path = OSM_CACHE_DIR / "access" / f"{key}.json"
+    cached = None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - path.stat().st_mtime < OSM_CACHE_SECONDS:
+            return cached
+    except (OSError, ValueError):
+        pass
+    try:
+        items = parse_access(_query_access(req.lat, req.lon, req.radius_m), projection, origin_x, origin_y, req.radius_m)
+    except (httpx.HTTPError, ET.ParseError, ValueError, TypeError, KeyError) as exc:
+        print(f"Warning: accessibility data unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return {**cached, "status": "stale"} if isinstance(cached, dict) else {"status": "unavailable", "lines": [], "stops": [], "features": []}
+    result = {"status": "available", **items, "source": "© OpenStreetMap contributors (ODbL)"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+PLAN_LINES = {"wall": "wall", "city_wall": "wall", "retaining_wall": "wall", "fence": "fence", "guard_rail": "fence", "handrail": "fence", "hedge": "hedge"}
+
+
+def parse_plan_details(elements: list[dict[str, Any]], transformer: Transformer, origin_x: float, origin_y: float) -> dict[str, list[dict[str, Any]]]:
+    """Walls, doors and outlines for the site plan drawing, in local [east, north] meters."""
+    lines, areas, entrances = [], [], []
+
+    def local(point: dict) -> list[float]:
+        x, y = transformer.transform(point["lon"], point["lat"])
+        return [round(x - origin_x, 2), round(y - origin_y, 2)]
+
+    for element in elements:
+        tags = element.get("tags") or {}
+        if "lat" in element:
+            if tags.get("entrance", "no") != "no":
+                entrances.append(local(element))
+            continue
+        points = [local(p) for p in element.get("geometry") or [] if p]
+        if len(points) < 2:
+            continue
+        if kind := PLAN_LINES.get(tags.get("barrier", "")):
+            lines.append({"kind": kind, "points": points})
+            continue
+        if len(points) < 4 or points[0] != points[-1]:
+            continue
+        kind = None
+        if tags.get("amenity") == "parking" and tags.get("parking", "surface") in {"surface", "street_side", "lane"}:
+            kind = "parking"
+        elif tags.get("landuse") in {"grass", "flowerbed"} or tags.get("leisure") in {"garden", "pitch"}:
+            kind = "lawn"
+        elif tags.get("natural") == "water" or tags.get("leisure") == "swimming_pool":
+            kind = "water"
+        elif tags.get("man_made") == "air_conditioning":
+            kind = "equipment"
+        if kind:
+            areas.append({"kind": kind, "points": points[:-1]})
+    return {"lines": lines, "areas": areas, "entrances": entrances}
+
+
+@app.post("/api/plan-details")
+def plan_details(req: TransportRequest):
+    """Mapped walls, fences, doors, parking and lawns for the site plan drawing."""
+    _, projection, origin_x, origin_y = local_projection(req.lat, req.lon)
+    key = hashlib.sha256(f"plan-1|{req.lat:.6f}|{req.lon:.6f}|{req.radius_m}".encode("utf-8")).hexdigest()
+    path = OSM_CACHE_DIR / "plan" / f"{key}.json"
+    cached = None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - path.stat().st_mtime < OSM_CACHE_SECONDS:
+            return cached
+    except (OSError, ValueError):
+        pass
+    around = f"(around:{req.radius_m},{req.lat},{req.lon})"
+    query = (f'[out:json][timeout:12];(way{around}["barrier"];way{around}["amenity"="parking"];way{around}["landuse"~"^(grass|flowerbed)$"];'
+             f'way{around}["leisure"~"^(garden|pitch|swimming_pool)$"];way{around}["natural"="water"];way{around}["man_made"="air_conditioning"];node{around}["entrance"];);out tags geom;')
+    try:
+        items = parse_plan_details(_query_osm_features(req.lat, req.lon, req.radius_m, query), projection, origin_x, origin_y)
+    except (httpx.HTTPError, ET.ParseError, ValueError, TypeError, KeyError) as exc:
+        print(f"Warning: plan details unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return {**cached, "status": "stale"} if isinstance(cached, dict) else {"status": "unavailable", "lines": [], "areas": [], "entrances": []}
+    result = {"status": "available", **items, "source": "© OpenStreetMap contributors (ODbL)"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+@app.post("/api/street-lamps")
+def street_lamps(req: TransportRequest):
+    """Street lamps mapped in OpenStreetMap, at their mapped positions in local meters."""
+    _, projection, origin_x, origin_y = local_projection(req.lat, req.lon)
+    key = hashlib.sha256(f"lamps-1|{req.lat:.6f}|{req.lon:.6f}|{req.radius_m}".encode("utf-8")).hexdigest()
+    path = OSM_CACHE_DIR / "lamps" / f"{key}.json"
+    cached = None
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - path.stat().st_mtime < OSM_CACHE_SECONDS:
+            return cached
+    except (OSError, ValueError):
+        pass
+    query = f'[out:json][timeout:12];node(around:{req.radius_m},{req.lat},{req.lon})["highway"="street_lamp"];out;'
+    lamps = []
+    try:
+        for element in _query_osm_features(req.lat, req.lon, req.radius_m, query):
+            tags = element.get("tags") or {}
+            if element.get("type") != "node" or tags.get("highway") != "street_lamp":
+                continue
+            x, y = projection.transform(element["lon"], element["lat"])
+            if math.hypot(x - origin_x, y - origin_y) <= req.radius_m:
+                lamps.append({"id": element["id"], "position": [round(x - origin_x, 2), round(y - origin_y, 2)], "height_m": length_m(tags.get("height"))})
+    except (httpx.HTTPError, ET.ParseError, ValueError, TypeError, KeyError) as exc:
+        print(f"Warning: street lamps unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return {**cached, "status": "stale"} if isinstance(cached, dict) else {"status": "unavailable", "lamps": []}
+    result = {"status": "available", "lamps": lamps, "source": "© OpenStreetMap contributors (ODbL)"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+NASA_POWER_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
+SOLAR_YEARS = 10
+
+
+def sun_height(lat: float, day_of_year: int, solar_hour: float) -> float:
+    """Sine of the sun's altitude (Spencer 1971 declination)."""
+    g = 2 * math.pi * (day_of_year - 1 + (solar_hour - 12) / 24) / 365
+    declination = 0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g)
+    phi = math.radians(lat)
+    return math.sin(phi) * math.sin(declination) + math.cos(phi) * math.cos(declination) * math.cos(math.radians(15 * (solar_hour - 12)))
+
+
+def solar_climate(series: dict[str, dict[str, float]], lat: float, lon: float) -> dict[str, Any]:
+    """Average hourly sun data into beam and diffuse shares of the sunlight above the atmosphere.
+
+    series: hourly Wh/m2 keyed YYYYMMDDHH, each covering the hour that starts at that UTC time.
+    Returns 12 months x 24 solar hours (centered on 0:00, 1:00, ...). Shares, unlike W/m2,
+    can be applied to any date and minute, and they keep the measured energy totals.
+    """
+    keys = {"typical": ("ALLSKY_SFC_SW_DWN", "ALLSKY_SFC_SW_DIFF"), "clear": ("CLRSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DIFF")}
+    keys = {sky: pair for sky, pair in keys.items() if pair[0] in series}
+    totals = {sky: [[[0.0, 0.0, 0.0] for _ in range(24)] for _ in range(12)] for sky in keys}
+    flat = {sky: [0.0, 0] for sky in keys}
+    calendar: dict[str, tuple[int, float, float]] = {}
+    outside: dict[tuple[int, int], float] = {}
+    for stamp in series["ALLSKY_SFC_SW_DWN"]:
+        date, hour = stamp[:8], int(stamp[8:10])
+        if date not in calendar:
+            day = datetime.strptime(date, "%Y%m%d").timetuple().tm_yday
+            b = 2 * math.pi * (day - 81) / 365
+            equation = 9.87 * math.sin(2 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
+            calendar[date] = (day, lon / 15 + equation / 60, 1361 * (1 + 0.033 * math.cos(2 * math.pi * day / 365)))
+        day, shift, space = calendar[date]
+        solar = hour + 0.5 + shift
+        if (day, hour) not in outside:
+            outside[day, hour] = space * sum(max(0.0, sun_height(lat, day, solar + step)) for step in (-0.4, -0.2, 0, 0.2, 0.4)) / 5
+        horizontal = outside[day, hour]
+        lower = math.floor(solar)
+        for sky, (total_key, diffuse_key) in keys.items():
+            total, diffuse = series[total_key].get(stamp, -999), series[diffuse_key].get(stamp, -999)
+            if total < 0 or diffuse < 0:
+                continue
+            flat[sky][0] += total
+            flat[sky][1] += 1
+            if horizontal < 5:
+                continue
+            diffuse = min(diffuse, total)
+            for at, weight in ((lower, 1 - solar + lower), (lower + 1, solar - lower)):
+                cell = totals[sky][int(date[4:6]) - 1][at % 24]
+                cell[0] += weight * (total - diffuse)
+                cell[1] += weight * diffuse
+                cell[2] += weight * horizontal
+    result: dict[str, Any] = {}
+    for sky, months in totals.items():
+        if not flat[sky][1]:
+            raise ValueError("no usable solar data")
+        beam, scatter = [], []
+        for month in months:
+            valid = [h for h in range(24) if month[h][2] > 0]
+            if not valid:  # polar night
+                beam.append([0.0] * 24)
+                scatter.append([0.0] * 24)
+                continue
+            nearest = [min(valid, key=lambda v: abs(v - h)) for h in range(24)]
+            beam.append([round(month[h][0] / month[h][2], 4) for h in nearest])
+            scatter.append([round(month[h][1] / month[h][2], 4) for h in nearest])
+        result[sky] = {"beam": beam, "diffuse": scatter, "annual_kwh_m2": round(flat[sky][0] / flat[sky][1] * 8766 / 1000, 1)}
+    return result
+
+
+def epw_solar(text: str) -> dict[str, Any]:
+    """Sunlight shares from an EPW weather file, in the form solar_climate returns."""
+    rows = list(csv.reader(io.StringIO(text)))
+    head = rows[0]
+    if head[0] != "LOCATION" or len(head) < 9:
+        raise ValueError("The file has no LOCATION line")
+    lat, lon, zone = float(head[6]), float(head[7]), float(head[8])
+    total, diffuse, missing = {}, {}, 0
+    for row in rows[8:]:
+        if len(row) < 16 or (row[1], row[2]) == ("2", "29"):
+            continue
+        # Hour 1 is the hour that ends at 1:00, in the station's standard time.
+        stamp = f"2001{int(row[1]):02d}{int(row[2]):02d}{int(row[3]) - 1:02d}"
+        horizontal, scattered = float(row[13]), float(row[15])
+        if not (0 <= horizontal < 9999 and 0 <= scattered < 9999):  # 9999 marks a missing value
+            missing += 1
+            horizontal = scattered = -999
+        total[stamp], diffuse[stamp] = horizontal, scattered
+    if len(total) < 8760 or missing > 876 or sum(v for v in total.values() if v > 0) < 100_000:
+        raise ValueError("The file does not hold a full year of solar radiation")
+    # Stamps are in standard time, so only the distance to the time zone's meridian matters.
+    shares = solar_climate({"ALLSKY_SFC_SW_DWN": total, "ALLSKY_SFC_SW_DIFF": diffuse}, lat, lon - 15 * zone)["typical"]
+    return {**shares, "station": ", ".join(part.strip() for part in head[1:3] if part.strip()), "data": head[4].strip(), "lat": lat, "lon": lon, "missing_hours": missing}
+
+
+class WeatherSolarRequest(BaseModel):
+    filename: str = Field(min_length=5, max_length=260)
+    lat: float = Field(ge=-85, le=85)
+    lon: float = Field(ge=-180, le=180)
+
+
+@app.post("/api/weather/solar")
+def weather_solar(req: WeatherSolarRequest):
+    """Sunlight from an uploaded or downloaded EPW, and how far its station is from the site."""
+    path = _weather_path(req.filename)
+    if not path:
+        raise HTTPException(404, "Weather file not found. Upload it again.")
+    try:
+        result = epw_solar(path.read_text(encoding="utf-8", errors="replace"))
+    except (ValueError, IndexError) as exc:
+        reason = str(exc) if str(exc).startswith("The file") else "The file could not be read as an EPW"
+        raise HTTPException(422, f"{reason}, so it cannot be used for the solar map.") from exc
+    a, b = math.radians(req.lat), math.radians(result["lat"])
+    half = math.sin((a - b) / 2) ** 2 + math.cos(a) * math.cos(b) * math.sin(math.radians(req.lon - result["lon"]) / 2) ** 2
+    return {**result, "distance_km": round(12742 * math.asin(math.sqrt(half)), 1)}
+
+
+@app.post("/api/solar-climate")
+def solar_climate_data(req: TransportRequest):
+    """Typical and cloudless sunlight at the site from ten years of hourly satellite data."""
+    last = time.gmtime().tm_year - 1
+    path = OSM_CACHE_DIR / "solar" / f"1_{req.lat:.2f}_{req.lon:.2f}_{last}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    try:
+        with httpx.Client(timeout=httpx.Timeout(60.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+            def read(parameters: str) -> dict[str, dict[str, float]]:  # NASA limits the size of one request
+                response = client.get(NASA_POWER_URL, params={
+                    "community": "RE", "latitude": round(req.lat, 2), "longitude": round(req.lon, 2), "format": "JSON", "time-standard": "UTC",
+                    "start": f"{last - SOLAR_YEARS + 1}0101", "end": f"{last}1231", "parameters": parameters,
+                })
+                response.raise_for_status()
+                return response.json()["properties"]["parameter"]
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cloudy, clear = pool.map(read, ("ALLSKY_SFC_SW_DWN,ALLSKY_SFC_SW_DIFF", "CLRSKY_SFC_SW_DWN,CLRSKY_SFC_SW_DIFF"))
+        climate = solar_climate({**cloudy, **clear}, req.lat, req.lon)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+        print(f"Warning: solar climate unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return {"status": "unavailable"}
+    result = {"status": "available", "years": [last - SOLAR_YEARS + 1, last], "source": "NASA POWER hourly satellite data (CERES SYN1deg, about 1 degree)", **climate}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+def wind_climate(speeds: dict[str, float], directions: dict[str, float]) -> dict[str, Any]:
+    """Hourly 10 m wind (m/s, degrees it comes from) as 16-direction wind roses for the year and each season.
+
+    hours: share of all hours of the period in each 0.5 m/s step of speed, starting at 0.
+    """
+    seasons = {"year": range(1, 13), "spring": (3, 4, 5), "summer": (6, 7, 8), "fall": (9, 10, 11), "winter": (12, 1, 2)}
+    bins: dict[str, list[list[float]]] = {name: [[] for _ in range(16)] for name in seasons}
+    for stamp, speed in speeds.items():
+        direction = directions.get(stamp, -999)
+        if speed < 0 or direction < 0:
+            continue
+        sector, month = int((direction + 11.25) // 22.5) % 16, int(stamp[4:6])
+        for name, months in seasons.items():
+            if month in months:
+                bins[name][sector].append(speed)
+    result = {}
+    for name, sectors in bins.items():
+        hours = sum(map(len, sectors))
+        if not hours:
+            raise ValueError("no usable wind data")
+        result[name] = [{
+            "share": round(len(s) / hours, 4),
+            "mean_ms": round(sum(s) / len(s), 2) if s else None,
+            "strong_ms": round(sorted(s)[int(len(s) * 0.95)], 2) if s else None,  # exceeded 5% of the time
+            "hours": [round(sum(1 for v in s if int(v * 2) == step) / hours, 6) for step in range(int(max(s) * 2) + 1)] if s else [],
+        } for s in sectors]
+    return result
+
+
+@app.post("/api/wind-climate")
+def wind_climate_data(req: TransportRequest):
+    """How often and how strongly wind blows from each direction, from ten years of hourly weather data."""
+    last = time.gmtime().tm_year - 1
+    path = OSM_CACHE_DIR / "wind" / f"2_{req.lat:.2f}_{req.lon:.2f}_{last}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    try:
+        with httpx.Client(timeout=httpx.Timeout(60.0, connect=8.0), headers={"User-Agent": USER_AGENT}) as client:
+            response = client.get(NASA_POWER_URL, params={
+                "community": "RE", "latitude": round(req.lat, 2), "longitude": round(req.lon, 2), "format": "JSON", "time-standard": "UTC",
+                "start": f"{last - SOLAR_YEARS + 1}0101", "end": f"{last}1231", "parameters": "WS10M,WD10M",
+            })
+            response.raise_for_status()
+            series = response.json()["properties"]["parameter"]
+        roses = wind_climate(series["WS10M"], series["WD10M"])
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+        print(f"Warning: wind climate unavailable: {type(exc).__name__} ({str(exc)[:160]})")
+        return {"status": "unavailable"}
+    result = {"status": "available", "years": [last - SOLAR_YEARS + 1, last], "source": "NASA POWER hourly 10 m wind (MERRA-2, about 50 km grid)", "periods": roses}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(result), encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+@app.post("/api/generate")
+def generate(req: GenerateRequest):
+    start = time.monotonic()
+    pinned = req.lat is not None and req.lon is not None
+    lat, lon, label = (req.lat, req.lon, pin_label(req.lat, req.lon)) if pinned else geocode(req.address)
+    epsg, projection, origin_x, origin_y = local_projection(lat, lon)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        lidar_job = pool.submit(fetch_lidar, lat, lon, req.radius_m, epsg) if req.buildings or req.trees or req.terrain or req.topography else None
         tree_job = pool.submit(query_osm_trees, lat, lon, req.radius_m) if req.trees else None
         canopy_job = pool.submit(fetch_canopy, lat, lon, req.radius_m) if req.trees else None
         hydrology_job = pool.submit(site_hydrology, lat, lon, req.radius_m, epsg, origin_x, origin_y)
@@ -1334,12 +2591,20 @@ def generate(req: GenerateRequest):
         tree_elements, tree_status = tree_job.result() if tree_job else ([], "disabled")
         canopy = canopy_job.result() if canopy_job else None
         hydrology = hydrology_job.result()
+        lidar = lidar_job.result() if lidar_job else None
     buildings, roads = parse_osm(elements, projection, origin_x, origin_y)
-    detected = canopy_trees(canopy, projection, origin_x, origin_y, lat, req.radius_m, buildings) if canopy else None
-    trees = parse_trees(tree_elements, projection, origin_x, origin_y, req.radius_m, detected)
-    if canopy:
+    measured = measure_buildings(buildings, lidar, origin_x, origin_y) if lidar else 0
+    leveled = roof_levels(buildings, lidar, origin_x, origin_y) if lidar else 0
+    measured += sum(bool(b.get("open_structure")) for b in buildings)
+    # Trees grow, so an old scan is only used for buildings.
+    if req.trees and lidar and lidar["plants"] is not None and time.gmtime().tm_year - lidar["year"] <= 6:
+        detected, detected_source = lidar_trees(lidar, origin_x, origin_y, req.radius_m, buildings), f"usgs_lidar_{lidar['year']}"
+    else:
+        detected, detected_source = canopy_trees(canopy, projection, origin_x, origin_y, lat, req.radius_m, buildings) if canopy else None, "canopy_map"
+    trees = parse_trees(tree_elements, projection, origin_x, origin_y, req.radius_m, detected, detected_source)
+    if detected is not None:
         tree_status = "available"
-    tree_source = "disabled" if not req.trees else "canopy_map" if canopy else "osm_only"
+    tree_source = "disabled" if not req.trees else detected_source if detected is not None else "osm_only"
     osm_status = "available" if elements or not (req.buildings or req.roads) else "unavailable_fallback"
     # Editable model geometry comes only from OSM. Add independent approximate
     # footprint centroids to aim optional Street View / Google 3D at a building.
@@ -1351,17 +2616,17 @@ def generate(req: GenerateRequest):
             b_lon, b_lat = inverse.transform(origin_x + sum(xs)/len(xs), origin_y + sum(ys)/len(ys))
             building["lat"] = round(b_lat, 7)
             building["lon"] = round(b_lon, 7)
-    terrain = terrain_grid(lat, lon, req.radius_m, projection, origin_x, origin_y) if req.terrain or req.topography else {"status": "disabled", "n": 2, "radius_m": req.radius_m, "elevations_m": [0, 0, 0, 0], "datum_min_m": None, "resolution_note": "Terrain layer disabled"}
+    terrain = (lidar and lidar_terrain(lidar, req.radius_m, origin_x, origin_y)) or terrain_grid(lat, lon, req.radius_m, projection, origin_x, origin_y) if req.terrain or req.topography else {"status": "disabled", "n": 2, "radius_m": req.radius_m, "elevations_m": [0, 0, 0, 0], "datum_min_m": None, "resolution_note": "Terrain layer disabled"}
     wind = current_wind(lat, lon)
     return {
-        "location": {"address": label, "lat": lat, "lon": lon, "radius_m": req.radius_m, "projected_crs": f"EPSG:{epsg}", "local_origin_easting": round(origin_x, 3), "local_origin_northing": round(origin_y, 3)},
+        "location": {"source": "pin" if pinned else "address", "address": label, "lat": lat, "lon": lon, "radius_m": req.radius_m, "projected_crs": f"EPSG:{epsg}", "local_origin_easting": round(origin_x, 3), "local_origin_northing": round(origin_y, 3)},
         "buildings": buildings,
         "roads": roads,
         "trees": trees,
         "hydrology": hydrology,
         "terrain": terrain,
         "wind": wind,
-        "metadata": {"building_count": len(buildings), "road_count": len(roads), "tree_count": len(trees), "mapped_tree_count": sum(t["source"] == "osm_tree" for t in trees), "detected_tree_count": sum(t["source"] == "canopy_map" for t in trees), "tree_status": tree_status, "tree_source": tree_source, "elapsed_s": round(time.monotonic() - start, 2), "osm_status": osm_status, "osm_note": "OpenStreetMap geometry was unavailable; showing the geocoded site without buildings or roads." if osm_status == "unavailable_fallback" else None, "osm_license": "© OpenStreetMap contributors (ODbL)", "limitations": "Building relation multipolygons are not yet handled; untagged heights are unknown, not measured. Trees are detected from a satellite-derived canopy height map (Meta/WRI CHM v2), not surveyed; crown widths are estimated from height. If that map is unavailable, trees in OSM rows and woodland are representative placements with assumed sizes."},
+        "metadata": {"building_count": len(buildings), "road_count": len(roads), "tree_count": len(trees), "mapped_tree_count": sum(t["source"] == "osm_tree" for t in trees), "detected_tree_count": sum(t["source"] == detected_source for t in trees), "measured_building_count": measured, "roof_level_building_count": leveled, "lidar_year": lidar["year"] if lidar else None, "tree_status": tree_status, "tree_source": tree_source, "elapsed_s": round(time.monotonic() - start, 2), "osm_status": osm_status, "osm_note": "OpenStreetMap geometry was unavailable; showing the geocoded site without buildings or roads." if osm_status == "unavailable_fallback" else None, "osm_license": "© OpenStreetMap contributors (ODbL)", "limitations": "Building relation multipolygons are not yet handled; building heights marked usgs_lidar are the typical roof height in an airborne scan of that year; the rest come from OSM tags or are unknown. Trees marked usgs_lidar are measured by the scan; those marked canopy_map come from a satellite-derived canopy height map (Meta/WRI CHM v2), with crown widths estimated from height. If that map is unavailable, trees in OSM rows and woodland are representative placements with assumed sizes."},
     }
 
 
